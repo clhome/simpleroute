@@ -17,6 +17,11 @@ pub struct SharedState {
     pub current_tx_speed: f64,
     pub show_window_requested: Arc<std::sync::atomic::AtomicBool>,
     pub exit_requested: Arc<std::sync::atomic::AtomicBool>,
+    /// 主窗口当前是否“应当可见”。
+    /// 关键：窗口隐藏期间**绝对不允许**再产生任何待处理重绘请求
+    /// （见 update() 末尾与 main.rs 监控线程），否则 eframe/winit 的
+    /// 事件循环会把 ControlFlow 留在 Poll 上并 100% 空转一个 CPU 核。
+    pub window_visible: Arc<std::sync::atomic::AtomicBool>,
     pub lang: Language,
 }
 
@@ -144,10 +149,22 @@ fn custom_toggle_ui(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
 
 impl eframe::App for SimplerouteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 第一次渲染帧时，强制发送 Visible(false) 命令，以确保无论 winit/UAC 初始化状态如何，窗口都能静默隐藏启动
+        // 本帧是否刚刚把窗口“隐藏”（移出屏幕）掉了。
+        // 隐藏后 update() 不再被调用（屏幕外的窗口没人驱动重绘），这一帧**必须**跳过重绘请求，
+        // 避免留下一个落到“无人绘制”状态上的到期重绘（eframe 会把事件循环留在
+        // ControlFlow::Poll 上 → 100% 空转一个核，详见 win32_hide_window() 的注释）。
+        let mut hiding_this_pass = false;
+        let window_visible = {
+            let state = self.state.read();
+            state.window_visible.clone()
+        };
+
+        // 第一次渲染帧时，兵底式再移一次屏：确保无论 winit/UAC 初始化如何，窗口都停在屏幕外（静默启动）
         if !self.first_frame_hidden {
             self.first_frame_hidden = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            crate::win32_hide_window();
+            window_visible.store(false, Ordering::Relaxed);
+            hiding_this_pass = true;
         }
 
         // 懒加载公司 logo 纹理
@@ -169,20 +186,21 @@ impl eframe::App for SimplerouteApp {
             )
         }).clone();
 
-        // 拦截点击右上角“关闭”按钮事件：取消窗口真正的退出关闭，改为仅将其隐藏
+        // 拦截点击右上角“关闭”按钮事件：取消窗口真正的退出关闭，改为仅将其隐藏（移出屏幕）
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            crate::win32_hide_window();
+            window_visible.store(false, Ordering::Relaxed);
+            hiding_this_pass = true;
         }
-
-        // 每 200 毫秒重绘一次，以保证网速与路由状态的顺滑刷新
-        ctx.request_repaint_after(std::time::Duration::from_millis(200));
 
         // 检查后台线程是否请求唤醒主窗口
         {
             let state = self.state.read();
             if state.show_window_requested.load(Ordering::Relaxed) {
                 state.show_window_requested.store(false, Ordering::Relaxed);
+                state.window_visible.store(true, Ordering::Relaxed);
+                crate::win32_show_window();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
@@ -276,7 +294,9 @@ impl eframe::App for SimplerouteApp {
                                     .min_size(egui::vec2(24.0, 24.0))
                             );
                             if close_btn.clicked() {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                                crate::win32_hide_window();
+                                window_visible.store(false, Ordering::Relaxed);
+                                hiding_this_pass = true;
                             }
                         });
                     });
@@ -767,6 +787,12 @@ impl eframe::App for SimplerouteApp {
                 ui.label(egui::RichText::new(lang.t("邮箱：admin@yftec.top", "Email: admin@yftec.top")).size(10.0).color(egui::Color32::from_rgb(120, 120, 130)));
             });
         });
+
+        // 仅在窗口可见且本帧未执行隐藏时请求 200ms 后重绘（保证网速/状态顺滑刷新）。
+        // 若窗口已隐藏，绝不留下待处理的重绘请求（详见本函数开头的说明）。
+        if !hiding_this_pass && window_visible.load(Ordering::Relaxed) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
     }
 }
 

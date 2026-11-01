@@ -181,3 +181,24 @@
 - [x] 编译测试验证，确保编译无任何乱码或错误，并在 exe 的右键属性详细信息中呈现完美的版权和公司信息 <!-- id: 89 -->
 
 
+
+## Phase 26: 长时间运行后 CPU 暴涨（100% 单核空转）根因定位与修复
+
+### 现象
+托盘常驻（主窗口隐藏）运行一段时间后 CPU 占用飙升至占满一个核，任务管理器可见 `simpleroute.exe` 长期 90%~100%，导致无法长时间开启。
+
+### 实测定位（`test/app_probe` 非管理员构建 + 逐项开关）
+- 隐藏状态下，**只要存在一个到期/待处理的重绘请求**（`update()` 里的 `request_repaint_after(200ms)`，或监控线程的 `ctx.request_repaint()`），winit 事件循环就会 100% 空转：实测 6.2s CPU / 7s 墙钟；去掉两处请求后同一场景为 0.34s / 7s。
+- 空转的是主线程（winit `Winit Thread Event Target` 窗口所属线程），期间 `update()` 完全不再被调用（帧数恒为 0），`ViewportCommand` 也不再生效。
+- 机制（源码核对）：`eframe 0.29` 的 `check_redraw_requests()` 在重绘到期时把 `ControlFlow` 设为 `Poll` 并 `window.request_redraw()`；Windows **不会给隐藏窗口送 WM_PAINT**（winit 的 `RedrawWindow(RDW_INTERNALPAINT)` 无反应），于是 `Poll` 永不复位 → 忙等。eframe 0.33 同样如此（未修复）。
+- 另一触发点：`ViewportCommand::Visible(false)` / 隐藏动作会引发 winit 的 `Moved`/`Resized` 事件，`egui-winit` 对其返回 `repaint: true` → eframe 立刻安排一次“到期重绘” → 同样落入 Poll 空转。
+- 附带实测：旧的路由检测每次 `route print -4` = **255~330ms 墙钟 / 65~95ms CPU**（进程创建 + 管道线程 + 全表枚举），每秒每条启用路由一次；`GetIpForwardTable2` 同样判定 = **0.05ms**（约 5000 倍）。
+
+### 修复
+- [x] 在 task.md 中创建 Phase 26 任务清单与根因记录 <!-- id: 90 -->
+- [x] gui.rs：`SharedState` 新增 `window_visible` 标志；`request_repaint_after(200ms)` 移到 `update()` 末尾并仅在「窗口应可见且本帧未执行隐藏」时调用 <!-- id: 91 -->
+- [x] main.rs：监控线程仅在 `window_visible` 为真时 `ctx.request_repaint()`，隐藏期间绝不留下待处理重绘请求 <!-- id: 92 -->
+- [x] main.rs/gui.rs：隐藏语义由 `ViewportCommand::Visible(false)` 改为「移出屏幕（`SetWindowPos(-20000,-20000)`）但保持 WS_VISIBLE」，彻底避开 Windows 隐藏窗口不送 WM_PAINT 的死区；启动同样改为屏幕外可见 + `with_taskbar(false)` 静默启动；显示时原位还原 <!-- id: 93 -->
+- [x] route_manager.rs：`check_route_active` 由 `route print -4` 子进程解析改为 `GetIpForwardTable2` 内核路由表只读查询（含掩码→前缀长度换算），Cargo.toml 补 `Win32_Networking_WinSock`/`Win32_NetworkManagement_Ndis` 特性 <!-- id: 94 -->
+- [x] 编译通过（0 warning），并用 `test/app_probe`（非管理员、隔离 APPDATA）验证：隐藏常驻 5 次 × 8s 全部 0.36~0.45s CPU（修复前 6.2s/7s），120s 长跑采样稳定在 0.1%~0.2% 单核，线程/句柄数平稳无泄漏 <!-- id: 95 -->
+- [x] 新增回归守卫 `test/verify_no_cpu_spin.ps1`：自动同步 src、构建探针、多次采样断言隐藏常驻 CPU 不越界 <!-- id: 96 -->

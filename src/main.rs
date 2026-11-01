@@ -50,6 +50,12 @@ fn load_window_icon() -> egui::IconData {
 /// 全局存储主窗口的 Win32 HWND 句柄，供后台线程直接通过 OS 原生 API 操控窗口显隐
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
+/// 移出屏幕时使用的坐标（远小于任何显示器边界，同时保证窗口仍为 WS_VISIBLE）
+const OFFSCREEN_POS: i32 = -20000;
+/// “隐藏”前窗口所在位置，恢复时原位还原
+static SAVED_WINDOW_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static SAVED_WINDOW_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
 /// 通过 Win32 FindWindowW 搜索主窗口句柄并缓存到全局静态变量
 #[cfg(target_os = "windows")]
 fn find_and_cache_hwnd(title: &str) {
@@ -70,15 +76,59 @@ fn find_and_cache_hwnd(title: &str) {
 }
 
 /// 通过 Win32 原生 API 直接强行拉起并前置主窗口（完全绕过 eframe/egui 内部管道）
-#[cfg(target_os = "windows")]
 fn win32_show_window() {
     let hwnd = MAIN_HWND.load(Ordering::Relaxed);
     if hwnd != 0 {
         unsafe {
-            use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SetForegroundWindow, SW_SHOW};
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                SetForegroundWindow, SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOSIZE,
+                SWP_NOZORDER, SW_SHOW,
+            };
+            // 先回到“隐藏”前的位置（首次显示时落在屏幕左上区域偏移一点的位置）
+            let mut x = SAVED_WINDOW_X.load(Ordering::Relaxed);
+            let mut y = SAVED_WINDOW_Y.load(Ordering::Relaxed);
+            if x <= OFFSCREEN_POS + 1 || y <= OFFSCREEN_POS + 1 || (x == 0 && y == 0) {
+                x = 120;
+                y = 120;
+            }
+            SetWindowPos(hwnd, 0, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
         }
+    }
+}
+
+/// 把主窗口移出所有显示器来“隐藏”，而**不**清除 WS_VISIBLE 标志。
+///
+/// 关键原因：Windows 不会给隐藏（WS_VISIBLE 为假）的窗口送 WM_PAINT，
+/// 而 eframe 0.29 在“重绘到期 + request_redraw 没反应”的情况下会把 winit
+/// 事件循环的 ControlFlow 永久留在 Poll 上，结果是后台常驻时 100% 占满一个 CPU 核
+/// （实测：隐藏窗口 + 待处理重绘 → 事件循环空转，CPU 从 0.2% 升到 100%）。
+/// 因此隐藏改为“移到屏幕外但保持可见”，并将重绘请求全部停掉（见 window_visible 标志）。
+fn win32_hide_window() {
+    let hwnd = MAIN_HWND.load(Ordering::Relaxed);
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+        };
+        let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(hwnd, &mut rect) != 0 && rect.left > OFFSCREEN_POS + 1 {
+            SAVED_WINDOW_X.store(rect.left, Ordering::Relaxed);
+            SAVED_WINDOW_Y.store(rect.top, Ordering::Relaxed);
+        }
+        SetWindowPos(
+            hwnd,
+            0,
+            OFFSCREEN_POS,
+            OFFSCREEN_POS,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -136,6 +186,8 @@ fn main() -> eframe::Result {
     // 初始化全局共享状态
     let show_window_requested = Arc::new(AtomicBool::new(false));
     let exit_requested = Arc::new(AtomicBool::new(false));
+    // 主窗口可见性标志：启动时静默隐藏，因此初始为 false
+    let window_visible = Arc::new(AtomicBool::new(false));
 
     let shared_state = Arc::new(RwLock::new(SharedState {
         config,
@@ -143,21 +195,28 @@ fn main() -> eframe::Result {
         current_tx_speed: 0.0,
         show_window_requested: show_window_requested.clone(),
         exit_requested: exit_requested.clone(),
+        window_visible: window_visible.clone(),
         lang,
     }));
 
 
 
     // 运行 eframe / egui 视口
+    //
+    // 注意：这里**不能**再用 with_visible(false)。窗口一旦真正隐藏，Windows 就不再送
+    // WM_PAINT，eframe 会把事件循环卡在 ControlFlow::Poll 上 100% 空转一个核。
+    // 静默启动改为：窗口保持可见，但创建在屏幕外（+ 不出现在任务栏/Alt-Tab）。
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(lang.t("Simpleroute 静态路由托盘管理器", "Simpleroute Route Manager"))
             .with_inner_size([460.0, 570.0])
             .with_resizable(false)
             .with_maximize_button(false)
+            .with_taskbar(false) // 纯托盘应用：不出现在任务栏与 Alt-Tab
             .with_decorations(false) // 隐藏 Windows 默认窗口头部边框
             .with_icon(load_window_icon())
-            .with_visible(false), // 启动时默认静默隐藏到托盘，不打扰用户
+            .with_position([OFFSCREEN_POS as f32, OFFSCREEN_POS as f32])
+            .with_visible(true), // 屏幕外可见，启动时对用户无感
         ..Default::default()
     };
 
@@ -222,6 +281,7 @@ fn main() -> eframe::Result {
                         #[cfg(target_os = "windows")]
                         win32_show_window();
                         // 同步 eframe 内部状态并请求重绘
+                        state_clone.read().window_visible.store(true, Ordering::Relaxed);
                         ctx_clone.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         ctx_clone.send_viewport_cmd(egui::ViewportCommand::Focus);
                         ctx_clone.request_repaint();
@@ -264,6 +324,7 @@ fn main() -> eframe::Result {
                             // 通过 Win32 原生 API 直接拉起窗口
                             #[cfg(target_os = "windows")]
                             win32_show_window();
+                            state_clone2.read().window_visible.store(true, Ordering::Relaxed);
                             ctx_clone2.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                             ctx_clone2.send_viewport_cmd(egui::ViewportCommand::Focus);
                             ctx_clone2.request_repaint();
@@ -292,6 +353,11 @@ fn main() -> eframe::Result {
                 };
                 let mut is_first_check = true;
                 let mut save_counter = 0; // 存盘防抖计数器
+                // 主窗口可见性句柄：窗口隐藏时绝不请求重绘（否则会让事件循环空转一个核）
+                let window_visible = {
+                    let state = state_for_monitor.read();
+                    state.window_visible.clone()
+                };
                 
                 loop {
                     let (alarm_enabled, alarm_limit, selected_name) = {
@@ -430,7 +496,11 @@ fn main() -> eframe::Result {
                     }
 
                     // 后台更新后主动唤醒 GUI 刷新界面数据，保持毫秒级流畅刷新
-                    ctx_for_monitor.request_repaint();
+                    // 注意：只在主窗口可见时请求重绘。窗口隐藏时 winit 不产生任何帧，
+                    // 而 eframe 仍会把 ControlFlow 留在 Poll 上 → 100% 单核空转（长跑 CPU 爆高的根因）
+                    if window_visible.load(Ordering::Relaxed) {
+                        ctx_for_monitor.request_repaint();
+                    }
                     
                     thread::sleep(Duration::from_secs(1));
                 }
