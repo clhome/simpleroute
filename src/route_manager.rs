@@ -3,15 +3,13 @@ use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::ptr;
 use std::str::FromStr;
-use std::thread;
-use std::time::Duration;
 
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
 };
 use windows_sys::Win32::Networking::WinSock::SOCKADDR_INET;
 
-use crate::config::{RouteItem, RouteStatus};
+use crate::config::RouteItem;
 
 // 隐藏控制台窗口的标志
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -152,23 +150,6 @@ pub fn check_route_active(target: &str, mask: &str, gateway: &str) -> bool {
     }
 
     found
-}
-
-/// 异步验证路由是否生效：延时 2 秒后检查状态并更新
-pub fn verify_route_async<F>(route: RouteItem, on_complete: F)
-where
-    F: FnOnce(RouteStatus) + Send + 'static,
-{
-    thread::spawn(move || {
-        // 延时 2 秒
-        thread::sleep(Duration::from_secs(2));
-
-        if check_route_active(&route.target, &route.mask, &route.gateway) {
-            on_complete(RouteStatus::Active);
-        } else {
-            on_complete(RouteStatus::Failed("验证失败: 活跃路由表中未找到匹配条目".to_string()));
-        }
-    });
 }
 
 /// 获取当前系统路由表中的所有手工添加静态路由，并过滤回环、广播、组播和直连网卡路由

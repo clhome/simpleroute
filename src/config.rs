@@ -1,6 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::time::Instant;
+
+/// 掉线后的自动重试间隔（每 10 分钟一次）
+pub const ROUTE_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// 最多自动下发次数（含掉线后立即执行的第 1 次），用尽后放弃自动重试
+pub const ROUTE_MAX_ATTEMPTS: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum RouteStatus {
@@ -26,6 +32,20 @@ pub struct RouteItem {
     pub enabled: bool,
     #[serde(skip)]
     pub status: RouteStatus,
+    /// 本次掉线已经自动下发的次数（不持久化，重启后重置）
+    #[serde(skip)]
+    pub retry_attempts: u32,
+    /// 下一次允许自动下发的时刻（不持久化，重启后重置）
+    #[serde(skip)]
+    pub next_retry_at: Option<Instant>,
+}
+
+impl RouteItem {
+    /// 清空自动重试计数（刚启用 / 手动重新检测 / 恢复成功后调用）
+    pub fn reset_retry_state(&mut self) {
+        self.retry_attempts = 0;
+        self.next_retry_at = None;
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -16,7 +16,7 @@ use eframe::egui;
 use tray_icon::menu::{Menu, MenuItem};
 use tray_icon::{Icon, TrayIconBuilder};
 
-use crate::config::{load_config, save_config, RouteStatus};
+use crate::config::{load_config, save_config, RouteStatus, ROUTE_MAX_ATTEMPTS, ROUTE_RETRY_INTERVAL};
 use crate::gui::{SharedState, SimplerouteApp};
 use crate::traffic::SpeedCalculator;
 use crate::route_manager::{check_route_active, add_route};
@@ -160,6 +160,8 @@ fn main() -> eframe::Result {
                 gateway,
                 enabled: true, // 已存在的静态路由，默认设为启用状态
                 status: RouteStatus::Active, // 已经在路由表，直接标记为生效
+                retry_attempts: 0,
+                next_retry_at: None,
             };
             config.routes.push(new_item);
             config_changed = true;
@@ -173,6 +175,9 @@ fn main() -> eframe::Result {
     for route in config.routes.iter_mut() {
         if route.enabled {
             route.status = RouteStatus::Verifying;
+            // 启动时立即下发第 1 次，之后按 10 分钟节奏重试
+            route.retry_attempts = 1;
+            route.next_retry_at = Some(Instant::now() + ROUTE_RETRY_INTERVAL);
             let r_clone = route.clone();
             // 在独立线程运行，防止阻塞主初始化流程
             thread::spawn(move || {
@@ -180,6 +185,7 @@ fn main() -> eframe::Result {
             });
         } else {
             route.status = RouteStatus::Inactive;
+            route.reset_retry_state();
         }
     }
 
@@ -297,7 +303,9 @@ fn main() -> eframe::Result {
                             let mut state = state_clone.write();
                             for r in state.config.routes.iter_mut() {
                                 if r.enabled {
+                                    // 手动重新检测 = 重新开始一轮自动恢复（清空重试计数）
                                     r.status = RouteStatus::Verifying;
+                                    r.reset_retry_state();
                                 }
                             }
                         }
@@ -424,48 +432,94 @@ fn main() -> eframe::Result {
                         }
                     }
 
-                    // 3. 路由运行状态自检与网络断开自动拉起恢复
+                    // 3. 路由运行状态自检与掉线自动恢复（每 10 分钟重试一次，共 3 次，失败后放弃）
                     {
+                        let now = Instant::now();
                         let mut state = state_for_monitor.write();
                         let mut changed = false;
-                        
-                        for route in state.config.routes.iter_mut() {
-                            if route.enabled {
-                                match route.status {
-                                    RouteStatus::Verifying | RouteStatus::Inactive => {
-                                        if check_route_active(&route.target, &route.mask, &route.gateway) {
-                                            let prev_status = route.status.clone();
-                                            route.status = RouteStatus::Active;
-                                            changed = true;
+                        let mut give_up_notices: Vec<String> = Vec::new();
 
-                                            // 非首次检测，且是从验证中恢复为已生效，说明是断网重拉恢复成功！
-                                            if !is_first_check && prev_status == RouteStatus::Verifying {
-                                                let r_name = route.name.clone();
-                                                let summary = lang.t("🔄 Simpleroute 路由已重建", "🔄 Simpleroute Route Rebuilt");
-                                                let body = if lang == crate::locale::Language::Zh {
-                                                    format!("静态路由 [{}] 意外丢失已在 1 秒内自动静默重建并生效！", r_name)
-                                                } else {
-                                                    format!("Static route [{}] was lost and has been rebuilt silently within 1 second!", r_name)
-                                                };
-                                                let _ = notify_rust::Notification::new()
-                                                    .summary(summary)
-                                                    .body(&body)
-                                                    .timeout(4000)
-                                                    .show();
-                                            }
-                                        } else if route.status == RouteStatus::Inactive {
-                                            // 处于激活标志却未检测到路由（可能断网后恢复），重新下发路由指令
-                                            route.status = RouteStatus::Verifying;
-                                            let r_clone = route.clone();
-                                            thread::spawn(move || {
-                                                let _ = add_route(&r_clone);
-                                            });
-                                        }
+                        for route in state.config.routes.iter_mut() {
+                            if !route.enabled {
+                                // 已关闭的路由：保持“已放弃”的原因供用户查看，其余情况置为未启用
+                                if route.status != RouteStatus::Inactive
+                                    && !matches!(route.status, RouteStatus::Failed(_))
+                                {
+                                    route.status = RouteStatus::Inactive;
+                                    changed = true;
+                                }
+                                route.reset_retry_state();
+                                continue;
+                            }
+
+                            match route.status {
+                                RouteStatus::Active => {
+                                    // 每秒健康检查；意外丢失则立即执行第 1 次自动下发
+                                    if !check_route_active(&route.target, &route.mask, &route.gateway) {
+                                        route.status = RouteStatus::Verifying;
+                                        route.retry_attempts = 1;
+                                        route.next_retry_at = Some(now + ROUTE_RETRY_INTERVAL);
+                                        changed = true;
+                                        let r_clone = route.clone();
+                                        thread::spawn(move || {
+                                            let _ = add_route(&r_clone);
+                                        });
                                     }
-                                    RouteStatus::Active => {
-                                        // 定期健康检查，若意外丢失，置为 Verifying 并自动重连修复！
-                                        if !check_route_active(&route.target, &route.mask, &route.gateway) {
-                                            route.status = RouteStatus::Verifying;
+                                }
+                                RouteStatus::Verifying | RouteStatus::Inactive => {
+                                    if check_route_active(&route.target, &route.mask, &route.gateway) {
+                                        let prev_status = route.status.clone();
+                                        route.status = RouteStatus::Active;
+                                        route.reset_retry_state();
+                                        changed = true;
+
+                                        // 非首次检测，且是从验证中恢复为已生效，说明是掉线后自动重拉恢复成功
+                                        if !is_first_check && prev_status != RouteStatus::Inactive {
+                                            let r_name = route.name.clone();
+                                            let summary = lang.t("🔄 Simpleroute 路由已重建", "🔄 Simpleroute Route Rebuilt");
+                                            let body = if lang == crate::locale::Language::Zh {
+                                                format!("静态路由 [{}] 意外丢失后已自动重建并生效！", r_name)
+                                            } else {
+                                                format!("Static route [{}] was lost and has been rebuilt automatically!", r_name)
+                                            };
+                                            let _ = notify_rust::Notification::new()
+                                                .summary(summary)
+                                                .body(&body)
+                                                .timeout(4000)
+                                                .show();
+                                        }
+                                    } else if route.retry_attempts == 0 {
+                                        // 首次进入验证：启动重载 / 刚启用 / 手动重新检测，立即下发第 1 次
+                                        route.status = RouteStatus::Verifying;
+                                        route.retry_attempts = 1;
+                                        route.next_retry_at = Some(now + ROUTE_RETRY_INTERVAL);
+                                        changed = true;
+                                        let r_clone = route.clone();
+                                        thread::spawn(move || {
+                                            let _ = add_route(&r_clone);
+                                        });
+                                    } else if route.next_retry_at.map_or(true, |t| now >= t) {
+                                        // 距上次下发已满 10 分钟仍未生效：还有额度就再试，用完则放弃
+                                        if route.retry_attempts >= ROUTE_MAX_ATTEMPTS {
+                                            route.status = RouteStatus::Failed(if lang == crate::locale::Language::Zh {
+                                                format!(
+                                                    "已自动重试 {} 次仍无法恢复，已停止自动重试并关闭开关",
+                                                    ROUTE_MAX_ATTEMPTS
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Still down after {} automatic retries; automatic recovery stopped and the switch was turned off",
+                                                    ROUTE_MAX_ATTEMPTS
+                                                )
+                                            });
+                                            route.next_retry_at = None;
+                                            // 放弃后把开关变成关闭状态（并落盘），用户手动开启即开始新一轮重试
+                                            route.enabled = false;
+                                            changed = true;
+                                            give_up_notices.push(route.name.clone());
+                                        } else {
+                                            route.retry_attempts += 1;
+                                            route.next_retry_at = Some(now + ROUTE_RETRY_INTERVAL);
                                             changed = true;
                                             let r_clone = route.clone();
                                             thread::spawn(move || {
@@ -473,15 +527,38 @@ fn main() -> eframe::Result {
                                             });
                                         }
                                     }
-                                    RouteStatus::Failed(_) => {}
                                 }
-                            } else {
-                                route.status = RouteStatus::Inactive;
+                                RouteStatus::Failed(_) => {
+                                    // 已放弃自动重试，等用户手动开关或“重新检测网络”
+                                }
                             }
                         }
-                        
+
                         if changed {
                             config_save_needed = true;
+                        }
+
+                        // 放弃自动重试时提示用户（在锁住状态块之后发通知，避免拖长持锁）
+                        if !give_up_notices.is_empty() {
+                            let summary = lang.t("⚠️ Simpleroute 路由恢复失败", "⚠️ Simpleroute Route Recovery Failed");
+                            for r_name in give_up_notices {
+                                let body = if lang == crate::locale::Language::Zh {
+                                    format!(
+                                        "静态路由 [{}] 掉线后自动重试 {} 次均未恢复，已停止自动重试并关闭开关；可在面板中手动重新开启。",
+                                        r_name, ROUTE_MAX_ATTEMPTS
+                                    )
+                                } else {
+                                    format!(
+                                        "Static route [{}] is still down after {} automatic retries; automatic recovery stopped and the switch was turned off. Re-enable it in the panel to try again.",
+                                        r_name, ROUTE_MAX_ATTEMPTS
+                                    )
+                                };
+                                let _ = notify_rust::Notification::new()
+                                    .summary(summary)
+                                    .body(&body)
+                                    .timeout(6000)
+                                    .show();
+                            }
                         }
                     }
 

@@ -33,6 +33,9 @@ pub struct SimplerouteApp {
     new_target: String,
     new_mask: String,
     new_gateway: String,
+
+    // 报警阈值的输入缓存（只有点“确认”或回车才写回配置，避免每帧重绑导致输入被覆盖）
+    alarm_limit_input: String,
     
     error_message: Option<String>,
     success_message: Option<String>,
@@ -47,12 +50,17 @@ pub struct SimplerouteApp {
 
 impl SimplerouteApp {
     pub fn new(state: Arc<RwLock<SharedState>>, tray: tray_icon::TrayIcon) -> Self {
+        let alarm_limit_input = {
+            let state = state.read();
+            format!("{:.1}", state.config.alarm_limit_mb)
+        };
         Self {
             state,
             new_name: String::new(),
             new_target: String::new(),
             new_mask: "255.255.255.255".to_string(), // 默认为单主机掩码
             new_gateway: String::new(),
+            alarm_limit_input,
             error_message: None,
             success_message: None,
             message_timer: 0.0,
@@ -212,12 +220,11 @@ impl eframe::App for SimplerouteApp {
         }
 
         // 读取当前全局网速、配置与今日/昨日流量
-        let (rx_speed, tx_speed, mut alarm_limit, mut alarm_enabled, lang, today_traffic, yesterday_traffic) = {
+        let (rx_speed, tx_speed, mut alarm_enabled, lang, today_traffic, yesterday_traffic) = {
             let state = self.state.read();
             (
                 state.current_rx_speed,
                 state.current_tx_speed,
-                state.config.alarm_limit_mb,
                 state.config.enable_alarm,
                 state.lang,
                 state.config.today_traffic_mb,
@@ -427,6 +434,7 @@ impl eframe::App for SimplerouteApp {
                     ui.add_space(6.0);
 
                     // 流量报警阈值设置
+                    let mut alarm_confirm_requested = false;
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(lang.t("流量超额弹窗报警:", "Traffic Limit Alert:")).size(12.0));
                         if custom_toggle_ui(ui, &mut alarm_enabled).changed() {
@@ -434,21 +442,51 @@ impl eframe::App for SimplerouteApp {
                             state.config.enable_alarm = alarm_enabled;
                             let _ = save_config(&state.config);
                         }
-                        
+
                         ui.add_space(12.0);
                         ui.label(egui::RichText::new(lang.t("报警值 (Mbps):", "Alarm Value (Mbps):")).size(12.0));
-                        
-                        let mut alarm_limit_str = format!("{:.1}", alarm_limit);
-                        ui.add(egui::TextEdit::singleline(&mut alarm_limit_str).desired_width(50.0));
-                        if let Ok(new_limit) = f64::from_str(&alarm_limit_str) {
-                            if new_limit != alarm_limit {
-                                alarm_limit = new_limit;
-                                let mut state = self.state.write();
-                                state.config.alarm_limit_mb = alarm_limit;
-                                let _ = save_config(&state.config);
-                            }
+
+                        // 输入框绑定持久化的 self.alarm_limit_input，只有“确认”或回车才生效
+                        let limit_edit = ui.add(
+                            egui::TextEdit::singleline(&mut self.alarm_limit_input)
+                                .desired_width(50.0)
+                        );
+                        if limit_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            alarm_confirm_requested = true;
+                        }
+                        if ui
+                            .button(egui::RichText::new(lang.t("确认", "OK")).size(11.0))
+                            .clicked()
+                        {
+                            alarm_confirm_requested = true;
                         }
                     });
+
+                    if alarm_confirm_requested {
+                        let raw = self.alarm_limit_input.trim().to_string();
+                        match f64::from_str(&raw) {
+                            Ok(v) if v.is_finite() && v > 0.0 => {
+                                self.alarm_limit_input = format!("{:.1}", v);
+                                {
+                                    let mut state = self.state.write();
+                                    state.config.alarm_limit_mb = v;
+                                    let _ = save_config(&state.config);
+                                }
+                                let msg = if lang == Language::Zh {
+                                    format!("报警阈值已更新为 {:.1} Mbps", v)
+                                } else {
+                                    format!("Alarm limit updated to {:.1} Mbps", v)
+                                };
+                                self.set_success(msg);
+                            }
+                            _ => {
+                                self.set_error(lang.t(
+                                    "报警值必须是大于 0 的数字",
+                                    "Alarm value must be a positive number",
+                                ).to_string());
+                            }
+                        }
+                    }
                 });
 
             ui.add_space(10.0);
@@ -572,32 +610,16 @@ impl eframe::App for SimplerouteApp {
                 for (index, new_val) in route_toggle_events {
                     if let Some(route) = state.config.routes.get_mut(index) {
                         route.enabled = new_val;
+                        route.reset_retry_state();
                         if new_val {
+                            // 立即下发第 1 次；若未生效，后续由监控线程按“10 分钟一次、共 3 次”重试
                             route.status = RouteStatus::Verifying;
+                            route.retry_attempts = 1;
+                            route.next_retry_at =
+                                Some(std::time::Instant::now() + crate::config::ROUTE_RETRY_INTERVAL);
                             let route_clone = route.clone();
-                            let state_clone = self.state.clone();
-                            
-                            // 异步调用系统命令添加路由，完成后触发异步验证
                             thread::spawn(move || {
-                                match add_route(&route_clone) {
-                                    Ok(_) => {
-                                        // 开启 2 秒后验证
-                                        let state_for_verify = state_clone.clone();
-                                        let target = route_clone.target.clone();
-                                        crate::route_manager::verify_route_async(route_clone, move |status| {
-                                            let mut st = state_for_verify.write();
-                                            if let Some(r) = st.config.routes.iter_mut().find(|r| r.target == target) {
-                                                r.status = status;
-                                            }
-                                        });
-                                    }
-                                    Err(e) => {
-                                        let mut st = state_clone.write();
-                                        if let Some(r) = st.config.routes.iter_mut().find(|r| r.target == route_clone.target) {
-                                            r.status = RouteStatus::Failed(e);
-                                        }
-                                    }
-                                }
+                                let _ = add_route(&route_clone);
                             });
                         } else {
                             route.status = RouteStatus::Inactive;
@@ -707,6 +729,8 @@ impl eframe::App for SimplerouteApp {
                                 gateway,
                                 enabled: false,
                                 status: RouteStatus::Inactive,
+                                retry_attempts: 0,
+                                next_retry_at: None,
                             };
 
                             // 3. 写入配置并保存
