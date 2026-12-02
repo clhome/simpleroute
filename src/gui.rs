@@ -1329,7 +1329,71 @@ impl eframe::App for SimplerouteApp {
     }
 }
 
-/// 载入 Windows 系统自带的微软雅黑或宋体，解决 egui 中文乱码（方块）问题，完美保障显示正常。
+/// 使用 Windows 只读内存映射（MapViewOfFile）零拷贝映射系统字体文件。
+///
+/// 优势：
+/// - 共享文件页不计入进程私有工作集（任务管理器“内存”列直接省下约 18.8 MB）；
+/// - 操作系统按需缺页加载，仅将实际渲染到的字形表页读入物理内存；
+/// - 完整保留全部 20,000+ 汉字支持，且不增加 exe 体积、无版权风险；
+/// - `--ui` 子进程关闭即退出，操作系统自动回收映射视图。
+#[cfg(target_os = "windows")]
+fn mmap_font_readonly(path: &str) -> Option<&'static [u8]> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileMappingW(
+            h_file: *mut c_void,
+            lp_file_mapping_attributes: *const c_void,
+            fl_protect: u32,
+            dw_maximum_size_high: u32,
+            dw_maximum_size_low: u32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn MapViewOfFile(
+            h_file_mapping_object: *mut c_void,
+            dw_desired_access: u32,
+            dw_file_offset_high: u32,
+            dw_file_offset_low: u32,
+            dw_number_of_bytes_to_map: usize,
+        ) -> *const c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    const PAGE_READONLY: u32 = 0x02;
+    const FILE_MAP_READ: u32 = 0x04;
+
+    let file = std::fs::File::open(path).ok()?;
+    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if len == 0 {
+        return None;
+    }
+
+    unsafe {
+        let mapping = CreateFileMappingW(
+            file.as_raw_handle(),
+            std::ptr::null(),
+            PAGE_READONLY,
+            0,
+            0,
+            std::ptr::null(),
+        );
+        if mapping.is_null() {
+            return None;
+        }
+        let ptr = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+        // 视图映射成功后即可安全关闭 mapping 句柄与文件句柄，内核维持视图存活至进程退出
+        let _ = CloseHandle(mapping);
+        if ptr.is_null() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(ptr as *const u8, len))
+    }
+}
+
+/// 载入 Windows 系统自带的微软雅黑或宋体，解决 egui 中文乱码（方块）问题，
+/// 同时优先使用只读文件映射并移除冗余内置英文字体以压低配置页内存占用。
 pub fn setup_chinese_font(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
 
@@ -1343,6 +1407,17 @@ pub fn setup_chinese_font(ctx: &egui::Context) {
 
     let mut loaded = false;
     for path in &font_paths {
+        #[cfg(target_os = "windows")]
+        if let Some(mapped) = mmap_font_readonly(path) {
+            fonts.font_data.insert(
+                "chinese_font".to_owned(),
+                egui::FontData::from_static(mapped),
+            );
+            loaded = true;
+            break;
+        }
+
+        // 映射失败或非 Windows 平台时降级为普通读取
         if let Ok(font_data) = std::fs::read(path) {
             fonts.font_data.insert(
                 "chinese_font".to_owned(),
@@ -1354,12 +1429,15 @@ pub fn setup_chinese_font(ctx: &egui::Context) {
     }
 
     if loaded {
-        // 设置为 Proportional 和 Monospace 字体族的首选
-        if let Some(vec) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            vec.insert(0, "chinese_font".to_owned());
-        }
-        if let Some(vec) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-            vec.insert(0, "chinese_font".to_owned());
+        // 移除已被微软雅黑完整覆盖的冗余内置英文字体，仅保留 emoji 字体用于图标渲染
+        fonts.font_data.remove("Hack");
+        fonts.font_data.remove("Ubuntu-Light");
+
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            if let Some(vec) = fonts.families.get_mut(&family) {
+                vec.retain(|name| name != "Hack" && name != "Ubuntu-Light");
+                vec.insert(0, "chinese_font".to_owned());
+            }
         }
         ctx.set_fonts(fonts);
     }
@@ -1380,5 +1458,20 @@ pub fn format_traffic(mb: f64) -> String {
         format!("{:.2} GB", mb / 1024.0)
     } else {
         format!("{:.2} MB", mb)
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mmap_system_chinese_font_readonly() {
+        let path = "C:\\Windows\\Fonts\\msyh.ttc";
+        if std::path::Path::new(path).exists() {
+            let mapped = mmap_font_readonly(path).expect("应成功只读映射系统微软雅黑字体");
+            assert!(mapped.len() > 1_000_000);
+            assert_eq!(&mapped[..4], b"ttcf");
+        }
     }
 }

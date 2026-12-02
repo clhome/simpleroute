@@ -24,3 +24,9 @@ png = "0.17"
 
 [build-dependencies]
 embed-resource = "2.4"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true

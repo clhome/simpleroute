@@ -69,6 +69,26 @@ pub fn main_window_title(lang: Language) -> &'static str {
     )
 }
 
+/// 提示 Windows 修剪当前进程工作集，将初始化阶段产生的一次性冷内存页归还系统。
+#[cfg(target_os = "windows")]
+fn trim_process_working_set() {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn SetProcessWorkingSetSize(
+            h_process: *mut c_void,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
+        ) -> i32;
+    }
+
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
 /// 尝试将已存在的 UI 子进程窗口前置激活
 #[cfg(target_os = "windows")]
 fn focus_existing_ui_window(title: &str) -> bool {
@@ -734,7 +754,8 @@ fn run_daemon_process() -> eframe::Result {
     for attempt in 0..5 {
         let tray_icon = create_default_icon();
         let tray_menu = Menu::new();
-        let show_item = MenuItem::with_id("show", lang.t("显示主界面", "Open UI Panel"), true, None);
+        let show_item =
+            MenuItem::with_id("show", lang.t("显示主界面", "Open UI Panel"), true, None);
         let recheck_item = MenuItem::with_id(
             "recheck",
             lang.t("重新检测网络", "Redetect Network"),
@@ -1105,6 +1126,9 @@ fn run_daemon_process() -> eframe::Result {
             DispatchMessageW, GetMessageW, MSG, SetTimer, TranslateMessage, WM_TIMER,
         };
 
+        // 启动初始化完成后修剪一次冷内存页，进一步压低后台常驻工作集
+        trim_process_working_set();
+
         let mut last_tooltip = String::new();
         unsafe {
             // 每 2 秒触发一次 WM_TIMER，在主线程内安全更新托盘 Tooltip（阻塞式等待，0% CPU）
@@ -1188,8 +1212,15 @@ fn run_ui_process(port: u16, token: String) -> eframe::Result {
             let ctx_poll = egui_ctx.clone();
             thread::spawn(move || {
                 let mut consecutive_failures = 0u32;
+                let mut tick = 0u32;
                 loop {
                     thread::sleep(Duration::from_millis(500));
+                    tick = tick.saturating_add(1);
+                    // 首帧与 OpenGL 上下文初始化稳定约 1.5s 后执行一次工作集修剪，回收驱动初始化冷页
+                    #[cfg(target_os = "windows")]
+                    if tick == 3 {
+                        trim_process_working_set();
+                    }
                     match client_poll.call(IpcCommand::GetSnapshot) {
                         Ok(resp) if resp.ok => {
                             consecutive_failures = 0;
