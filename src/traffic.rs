@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::ptr;
 use std::time::Instant;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -15,7 +16,7 @@ pub struct TrafficStats {
     pub total_tx: u64, // 累积发送字节
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InterfaceInfo {
     /// 网卡硬件描述名（与 GetIfTable2 Description 对应，用于流量统计匹配）
     pub friendly_name: String,

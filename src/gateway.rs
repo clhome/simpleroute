@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::ffi::CStr;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::ptr;
@@ -32,7 +33,7 @@ pub const PREFERRED_INTERFACE_METRIC: u32 = 5;
 pub const FALLBACK_INTERFACE_METRIC: u32 = 50;
 
 /// 本机识别到的可用网关选项（按网卡聚合）
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayOption {
     /// 网卡稳定唯一标识（Adapter GUID，如 `{XXXXXXXX-...}`）
     pub adapter_guid: String,

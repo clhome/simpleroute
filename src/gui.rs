@@ -2,15 +2,12 @@ use eframe::egui;
 use parking_lot::RwLock;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::thread;
 
-use crate::config::{AppConfig, RouteItem, RouteStatus, save_config};
-use crate::gateway::{
-    GatewayOption, apply_default_gateway_metric, detect_active_default_ipv4_adapter,
-};
+use crate::config::{AppConfig, RouteItem, RouteStatus};
+use crate::gateway::GatewayOption;
+use crate::ipc::{IpcClient, IpcCommand, IpcResponse, StateSnapshot};
 use crate::locale::Language;
-use crate::route_manager::{add_route, delete_route, format_cidr, parse_cidr_v4};
+use crate::route_manager::{format_cidr, parse_cidr_v4};
 use crate::traffic::InterfaceInfo;
 
 // 共享的应用程序状态
@@ -24,18 +21,12 @@ pub struct SharedState {
     pub active_default_adapter_guid: Option<String>,
     /// 缓存的非回环网卡列表，供流量统计下拉选择复用
     pub interfaces: Vec<InterfaceInfo>,
-    pub show_window_requested: Arc<std::sync::atomic::AtomicBool>,
-    pub exit_requested: Arc<std::sync::atomic::AtomicBool>,
-    /// 主窗口当前是否“应当可见”。
-    /// 关键：窗口隐藏期间**绝对不允许**再产生任何待处理重绘请求
-    /// （见 update() 末尾与 main.rs 监控线程），否则 eframe/winit 的
-    /// 事件循环会把 ControlFlow 留在 Poll 上并 100% 空转一个 CPU 核。
-    pub window_visible: Arc<std::sync::atomic::AtomicBool>,
     pub lang: Language,
 }
 
 pub struct SimplerouteApp {
     pub state: Arc<RwLock<SharedState>>,
+    ipc: IpcClient,
 
     // 临时输入表单变量
     new_name: String,
@@ -56,14 +47,10 @@ pub struct SimplerouteApp {
     message_timer: f64,
 
     logo_texture: Option<egui::TextureHandle>, // 缓存公司 Logo 图像纹理
-
-    _tray: tray_icon::TrayIcon, // 用来维持托盘的生命周期，加下划线避免 unused 警告
-    last_tooltip_text: String,  // 缓存上次设置的托盘 Tooltip，避免每一帧重复调用
-    first_frame_hidden: bool,   // 是否已在第一帧强制进行隐藏，以实现静默启动
 }
 
 impl SimplerouteApp {
-    pub fn new(state: Arc<RwLock<SharedState>>, tray: tray_icon::TrayIcon) -> Self {
+    pub fn new(state: Arc<RwLock<SharedState>>, ipc: IpcClient) -> Self {
         let (alarm_limit_input, default_route_gw_guid) = {
             let state = state.read();
             let first_v4 = state
@@ -76,6 +63,7 @@ impl SimplerouteApp {
         };
         Self {
             state,
+            ipc,
             new_name: String::new(),
             new_cidr: String::new(),
             selected_route_gateway_guid: default_route_gw_guid,
@@ -88,10 +76,29 @@ impl SimplerouteApp {
             success_message: None,
             message_timer: 0.0,
             logo_texture: None,
-            _tray: tray,
-            last_tooltip_text: String::new(),
-            first_frame_hidden: false,
         }
+    }
+
+    fn apply_snapshot(&self, snap: StateSnapshot) {
+        let mut guard = self.state.write();
+        guard.config = snap.config;
+        guard.current_rx_speed = snap.current_rx_speed;
+        guard.current_tx_speed = snap.current_tx_speed;
+        guard.gateways = snap.gateways;
+        guard.active_default_adapter_guid = snap.active_default_adapter_guid;
+        guard.interfaces = snap.interfaces;
+        guard.lang = snap.lang;
+    }
+
+    fn send_ipc(&mut self, cmd: IpcCommand) -> Result<IpcResponse, String> {
+        let mut resp = self.ipc.call(cmd)?;
+        if let Some(snap) = resp.snapshot.take() {
+            self.apply_snapshot(snap);
+        }
+        if !resp.ok {
+            return Err(resp.error.unwrap_or_else(|| "操作失败".to_string()));
+        }
+        Ok(resp)
     }
 
     /// 显示提示信息并在数秒后自动消除
@@ -205,24 +212,6 @@ fn custom_toggle_ui(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
 
 impl eframe::App for SimplerouteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 本帧是否刚刚把窗口“隐藏”（移出屏幕）掉了。
-        // 隐藏后 update() 不再被调用（屏幕外的窗口没人驱动重绘），这一帧**必须**跳过重绘请求，
-        // 避免留下一个落到“无人绘制”状态上的到期重绘（eframe 会把事件循环留在
-        // ControlFlow::Poll 上 → 100% 空转一个核，详见 win32_hide_window() 的注释）。
-        let mut hiding_this_pass = false;
-        let window_visible = {
-            let state = self.state.read();
-            state.window_visible.clone()
-        };
-
-        // 第一次渲染帧时，兵底式再移一次屏：确保无论 winit/UAC 初始化如何，窗口都停在屏幕外（静默启动）
-        if !self.first_frame_hidden {
-            self.first_frame_hidden = true;
-            crate::win32_hide_window();
-            window_visible.store(false, Ordering::Relaxed);
-            hiding_this_pass = true;
-        }
-
         // 懒加载公司 logo 纹理
         let logo_tex = self
             .logo_texture
@@ -245,31 +234,6 @@ impl eframe::App for SimplerouteApp {
             })
             .clone();
 
-        // 拦截点击右上角“关闭”按钮事件：取消窗口真正的退出关闭，改为仅将其隐藏（移出屏幕）
-        if ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            crate::win32_hide_window();
-            window_visible.store(false, Ordering::Relaxed);
-            hiding_this_pass = true;
-        }
-
-        // 检查后台线程是否请求唤醒主窗口
-        {
-            let state = self.state.read();
-            if state.show_window_requested.load(Ordering::Relaxed) {
-                state.show_window_requested.store(false, Ordering::Relaxed);
-                state.window_visible.store(true, Ordering::Relaxed);
-                crate::win32_show_window();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            }
-            if state.exit_requested.load(Ordering::Relaxed) {
-                // 直接强行退出进程，避免 ViewportCommand::Close 被 close_requested 拦截
-                let _ = crate::config::save_config(&state.config);
-                std::process::exit(0);
-            }
-        }
-
         // 读取当前全局网速、配置与今日/昨日流量
         let (rx_speed, tx_speed, mut alarm_enabled, lang, today_traffic, yesterday_traffic) = {
             let state = self.state.read();
@@ -282,44 +246,6 @@ impl eframe::App for SimplerouteApp {
                 state.config.yesterday_traffic_mb,
             )
         };
-
-        // 动态更新系统托盘的 Tooltip，仅在内容确实改变时才更新，降低系统调用开销
-        let tooltip_text = {
-            let today_traffic_str = format_traffic(today_traffic);
-            let diff_percent_str = if yesterday_traffic == 0.0 {
-                if today_traffic == 0.0 {
-                    "0%".to_string()
-                } else {
-                    "+100%".to_string()
-                }
-            } else {
-                let diff = (today_traffic - yesterday_traffic) / yesterday_traffic * 100.0;
-                if diff > 0.0 {
-                    format!("+{:.0}%", diff)
-                } else if diff < 0.0 {
-                    format!("{:.0}%", diff)
-                } else {
-                    "0%".to_string()
-                }
-            };
-
-            match lang {
-                // 压缩字数以完美适配 Windows 托盘单行显示阈值，避免系统强制换行
-                Language::Zh => format!(
-                    "御风 simpleroute 今日流量：{}（{}）",
-                    today_traffic_str, diff_percent_str
-                ),
-                Language::En => format!(
-                    "YF simpleroute Today: {} ({})",
-                    today_traffic_str, diff_percent_str
-                ),
-            }
-        };
-
-        if tooltip_text != self.last_tooltip_text {
-            let _ = self._tray.set_tooltip(Some(&tooltip_text));
-            self.last_tooltip_text = tooltip_text;
-        }
 
         // UI 风格设置：采用极富科技感的暗色微光色调
         let mut visuals = egui::Visuals::dark();
@@ -358,9 +284,8 @@ impl eframe::App for SimplerouteApp {
                                     .min_size(egui::vec2(24.0, 24.0))
                             );
                             if close_btn.clicked() {
-                                crate::win32_hide_window();
-                                window_visible.store(false, Ordering::Relaxed);
-                                hiding_this_pass = true;
+                                // 直接退出 UI 子进程，释放全部 OpenGL 与字体内存，守护进程继续后台常驻
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                         });
                     });
@@ -443,18 +368,18 @@ impl eframe::App for SimplerouteApp {
                                         )
                                         .clicked()
                                     {
-                                        {
-                                            let mut state = self.state.write();
-                                            state.config.selected_interface_name = None;
-                                            let _ = save_config(&state.config);
+                                        match self.send_ipc(IpcCommand::SetSelectedInterface {
+                                            interface_name: None,
+                                        }) {
+                                            Ok(_) => self.set_success(
+                                                lang.t(
+                                                    "已切换为默认无线网卡优先模式！",
+                                                    "Switched to default wireless card priority mode!",
+                                                )
+                                                .to_string(),
+                                            ),
+                                            Err(e) => self.set_error(e),
                                         }
-                                        self.set_success(
-                                            lang.t(
-                                                "已切换为默认无线网卡优先模式！",
-                                                "Switched to default wireless card priority mode!",
-                                            )
-                                            .to_string(),
-                                        );
                                     }
 
                                     if !interfaces.is_empty() {
@@ -473,24 +398,27 @@ impl eframe::App for SimplerouteApp {
                                         let is_selected = current_selected.as_ref()
                                             == Some(&interface.friendly_name);
                                         if ui.selectable_label(is_selected, label_text).clicked() {
-                                            {
-                                                let mut state = self.state.write();
-                                                state.config.selected_interface_name =
-                                                    Some(interface.friendly_name.clone());
-                                                let _ = save_config(&state.config);
+                                            match self.send_ipc(IpcCommand::SetSelectedInterface {
+                                                interface_name: Some(
+                                                    interface.friendly_name.clone(),
+                                                ),
+                                            }) {
+                                                Ok(_) => {
+                                                    let success_msg = if lang == Language::Zh {
+                                                        format!(
+                                                            "已成功切换监听网卡为：{}",
+                                                            interface.display_name
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "Successfully switched interface to: {}",
+                                                            interface.display_name
+                                                        )
+                                                    };
+                                                    self.set_success(success_msg);
+                                                }
+                                                Err(e) => self.set_error(e),
                                             }
-                                            let success_msg = if lang == Language::Zh {
-                                                format!(
-                                                    "已成功切换监听网卡为：{}",
-                                                    interface.display_name
-                                                )
-                                            } else {
-                                                format!(
-                                                    "Successfully switched interface to: {}",
-                                                    interface.display_name
-                                                )
-                                            };
-                                            self.set_success(success_msg);
                                         }
                                     }
                                 });
@@ -530,10 +458,12 @@ impl eframe::App for SimplerouteApp {
                     let mut alarm_confirm_requested = false;
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(lang.t("流量超额弹窗报警:", "Traffic Limit Alert:")).size(12.0));
-                        if custom_toggle_ui(ui, &mut alarm_enabled).changed() {
-                            let mut state = self.state.write();
-                            state.config.enable_alarm = alarm_enabled;
-                            let _ = save_config(&state.config);
+                        if custom_toggle_ui(ui, &mut alarm_enabled).changed()
+                            && let Err(e) = self.send_ipc(IpcCommand::SetAlarmEnabled {
+                                enabled: alarm_enabled,
+                            })
+                        {
+                            self.set_error(e);
                         }
 
                         ui.add_space(12.0);
@@ -560,17 +490,17 @@ impl eframe::App for SimplerouteApp {
                         match f64::from_str(&raw) {
                             Ok(v) if v.is_finite() && v > 0.0 => {
                                 self.alarm_limit_input = format!("{:.1}", v);
-                                {
-                                    let mut state = self.state.write();
-                                    state.config.alarm_limit_mb = v;
-                                    let _ = save_config(&state.config);
+                                match self.send_ipc(IpcCommand::SetAlarmLimit { limit_mb: v }) {
+                                    Ok(_) => {
+                                        let msg = if lang == Language::Zh {
+                                            format!("报警阈值已更新为 {:.1} Mbps", v)
+                                        } else {
+                                            format!("Alarm limit updated to {:.1} Mbps", v)
+                                        };
+                                        self.set_success(msg);
+                                    }
+                                    Err(e) => self.set_error(e),
                                 }
-                                let msg = if lang == Language::Zh {
-                                    format!("报警阈值已更新为 {:.1} Mbps", v)
-                                } else {
-                                    format!("Alarm limit updated to {:.1} Mbps", v)
-                                };
-                                self.set_success(msg);
                             }
                             _ => {
                                 self.set_error(lang.t(
@@ -705,44 +635,46 @@ impl eframe::App for SimplerouteApp {
                 });
 
             if refresh_clicked {
-                let summary = crate::refresh_gateways_and_sync(&self.state, true);
-                if let Some(err) = summary.default_metric_error {
-                    self.set_error(err);
-                } else if !summary.updated_route_names.is_empty() {
-                    let msg = if lang == Language::Zh {
-                        format!(
-                            "已刷新 {} 个网关，并自动更新 {} 条路由的动态网关",
-                            summary.gateway_count,
-                            summary.updated_route_names.len()
-                        )
-                    } else {
-                        format!(
-                            "Refreshed {} gateway(s) and synced {} dynamic route(s)",
-                            summary.gateway_count,
-                            summary.updated_route_names.len()
-                        )
-                    };
-                    self.set_success(msg);
-                } else {
-                    let msg = if lang == Language::Zh {
-                        format!("已刷新本机网关地址，共识别 {} 个活跃网关", summary.gateway_count)
-                    } else {
-                        format!("Refreshed gateways: {} active gateway(s) found", summary.gateway_count)
-                    };
-                    self.set_success(msg);
+                match self.send_ipc(IpcCommand::RefreshGateways {
+                    force_apply_default_metric: true,
+                }) {
+                    Ok(resp) => {
+                        let summary = resp.refresh_summary.unwrap_or_default();
+                        if let Some(err) = summary.default_metric_error {
+                            self.set_error(err);
+                        } else if !summary.updated_route_names.is_empty() {
+                            let msg = if lang == Language::Zh {
+                                format!(
+                                    "已刷新 {} 个网关，并自动更新 {} 条路由的动态网关",
+                                    summary.gateway_count,
+                                    summary.updated_route_names.len()
+                                )
+                            } else {
+                                format!(
+                                    "Refreshed {} gateway(s) and synced {} dynamic route(s)",
+                                    summary.gateway_count,
+                                    summary.updated_route_names.len()
+                                )
+                            };
+                            self.set_success(msg);
+                        } else {
+                            let msg = if lang == Language::Zh {
+                                format!("已刷新本机网关地址，共识别 {} 个活跃网关", summary.gateway_count)
+                            } else {
+                                format!("Refreshed gateways: {} active gateway(s) found", summary.gateway_count)
+                            };
+                            self.set_success(msg);
+                        }
+                    }
+                    Err(e) => self.set_error(e),
                 }
             }
 
             if let Some(target_guid) = default_gateway_action {
-                match apply_default_gateway_metric(target_guid.as_deref(), &gateways) {
-                    Ok(()) => {
-                        let new_active = detect_active_default_ipv4_adapter(&gateways);
-                        {
-                            let mut s = self.state.write();
-                            s.config.default_gateway_adapter_guid = target_guid.clone();
-                            s.active_default_adapter_guid = new_active;
-                            let _ = save_config(&s.config);
-                        }
+                match self.send_ipc(IpcCommand::SetDefaultGateway {
+                    adapter_guid: target_guid.clone(),
+                }) {
+                    Ok(_) => {
                         let msg = match target_guid.as_deref().and_then(|guid| {
                             gateways.iter().find(|g| g.adapter_guid == guid)
                         }) {
@@ -771,13 +703,13 @@ impl eframe::App for SimplerouteApp {
             ui.label(egui::RichText::new(lang.t("📌 静态路由配置列表", "📌 Static Route Configurations")).size(13.0).strong().color(egui::Color32::from_rgb(200, 200, 210)));
             ui.add_space(4.0);
 
-            let mut routes_to_delete = Vec::new();
-            let mut route_toggle_events = Vec::new();
+            let mut routes_to_delete: Vec<String> = Vec::new();
+            let mut route_toggle_events: Vec<(String, bool)> = Vec::new();
             let mut route_to_edit: Option<RouteItem> = None;
 
             egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
-                let mut state = self.state.write();
-                let routes = &mut state.config.routes;
+                let state = self.state.read();
+                let routes = &state.config.routes;
 
                 if routes.is_empty() {
                     ui.vertical_centered(|ui| {
@@ -786,7 +718,7 @@ impl eframe::App for SimplerouteApp {
                         ui.add_space(20.0);
                     });
                 } else {
-                    for (index, route) in routes.iter_mut().enumerate() {
+                    for route in routes.iter() {
                         let card_color = if route.enabled {
                             egui::Color32::from_rgb(24, 28, 38) // 开启时：科技微蓝背景
                         } else {
@@ -864,7 +796,7 @@ impl eframe::App for SimplerouteApp {
                                             .on_hover_text(lang.t("删除路由", "Delete Route"))
                                             .clicked()
                                         {
-                                            routes_to_delete.push(index);
+                                            routes_to_delete.push(route.id.clone());
                                         }
 
                                         ui.add_space(4.0);
@@ -910,7 +842,7 @@ impl eframe::App for SimplerouteApp {
                                             };
                                             toggle_resp.on_hover_text(tip);
                                         } else if toggle_resp.changed() {
-                                            route_toggle_events.push((index, is_enabled));
+                                            route_toggle_events.push((route.id.clone(), is_enabled));
                                         }
                                     });
                                 });
@@ -939,71 +871,22 @@ impl eframe::App for SimplerouteApp {
                     .map(|g| g.adapter_guid.clone());
             }
 
-            // 处理路由删除与快捷开关事件（在释放锁后运行系统命令，避免锁竞争死锁）
-            if !routes_to_delete.is_empty() || !route_toggle_events.is_empty() {
-                let mut state = self.state.write();
-                let cached_gateways = state.gateways.clone();
-
-                // 处理删除
-                for &index in routes_to_delete.iter().rev() {
-                    let route = state.config.routes.remove(index);
-                    if self.editing_route_id.as_deref() == Some(route.id.as_str()) {
-                        self.editing_route_id = None;
-                    }
-                    if route.enabled {
-                        let target = route.target.clone();
-                        let mask = route.mask.clone();
-                        let gw = route.gateway.clone();
-                        thread::spawn(move || {
-                            let _ = delete_route(&target, &mask, Some(&gw));
-                        });
-                    }
+            // 处理路由删除与快捷开关事件（通过 IPC 交给守护进程执行）
+            for route_id in routes_to_delete {
+                if self.editing_route_id.as_deref() == Some(route_id.as_str()) {
+                    self.editing_route_id = None;
                 }
-
-                // 处理快捷开关
-                for (index, new_val) in route_toggle_events {
-                    if let Some(route) = state.config.routes.get_mut(index) {
-                        if new_val && !crate::is_route_gateway_available(route, &cached_gateways) {
-                            route.enabled = false;
-                            route.status = RouteStatus::Inactive;
-                            route.reset_retry_state();
-                            continue;
-                        }
-                        route.enabled = new_val;
-                        route.reset_retry_state();
-                        if new_val {
-                            // 启用前优先同步绑定网卡的最新动态 IPv4 网关
-                            if let Some(ref guid) = route.adapter_guid {
-                                if let Some(gw) = cached_gateways.iter().find(|g| &g.adapter_guid == guid) {
-                                    if let Some(ref latest_v4) = gw.ipv4_gateway {
-                                        route.gateway = latest_v4.clone();
-                                    }
-                                    route.adapter_name = Some(gw.adapter_short_label(lang));
-                                }
-                            }
-                            // 立即下发第 1 次；若未生效，后续由监控线程按“10 分钟一次、共 3 次”重试
-                            route.status = RouteStatus::Verifying;
-                            route.retry_attempts = 1;
-                            route.next_retry_at =
-                                Some(std::time::Instant::now() + crate::config::ROUTE_RETRY_INTERVAL);
-                            let route_clone = route.clone();
-                            let if_idx = crate::resolve_route_if_index(route, &cached_gateways);
-                            thread::spawn(move || {
-                                let _ = add_route(&route_clone, if_idx);
-                            });
-                        } else {
-                            route.status = RouteStatus::Inactive;
-                            let target = route.target.clone();
-                            let mask = route.mask.clone();
-                            let gw = route.gateway.clone();
-                            thread::spawn(move || {
-                                let _ = delete_route(&target, &mask, Some(&gw));
-                            });
-                        }
-                    }
+                if let Err(e) = self.send_ipc(IpcCommand::DeleteRoute { id: route_id }) {
+                    self.set_error(e);
                 }
-
-                let _ = save_config(&state.config);
+            }
+            for (route_id, new_val) in route_toggle_events {
+                if let Err(e) = self.send_ipc(IpcCommand::ToggleRoute {
+                    id: route_id,
+                    enabled: new_val,
+                }) {
+                    self.set_error(e);
+                }
             }
 
             ui.add_space(8.0);
@@ -1168,18 +1051,22 @@ impl eframe::App for SimplerouteApp {
                                 next_retry_at: None,
                             };
 
-                            // 3. 写入配置并保存
-                            {
-                                let mut state = self.state.write();
-                                state.config.routes.push(new_item);
-                                let _ = save_config(&state.config);
+                            // 3. 通过 IPC 交给守护进程写入配置并保存
+                            match self.send_ipc(IpcCommand::AddRoute { route: new_item }) {
+                                Ok(_) => {
+                                    // 4. 清除临时输入并显示成功提示
+                                    self.new_cidr.clear();
+                                    self.new_name.clear();
+                                    self.set_success(
+                                        lang.t(
+                                            "静态路由配置已成功添加到本地！",
+                                            "Static route config added successfully!",
+                                        )
+                                        .to_string(),
+                                    );
+                                }
+                                Err(e) => self.set_error(e),
                             }
-
-                            // 4. 清除临时输入并显示成功提示
-                            self.new_cidr.clear();
-                            self.new_name.clear();
-
-                            self.set_success(lang.t("静态路由配置已成功添加到本地！", "Static route config added successfully!").to_string());
                         }
                     });
                 });
@@ -1392,67 +1279,27 @@ impl eframe::App for SimplerouteApp {
                                     };
                                     self.set_error(err_msg);
                                 } else {
-                                    let mut rebuild_task: Option<(
-                                        String,
-                                        String,
-                                        String,
-                                        RouteItem,
-                                        u32,
-                                    )> = None;
-                                    {
-                                        let mut state = self.state.write();
-                                        if let Some(route) =
-                                            state.config.routes.iter_mut().find(|r| r.id == edit_id)
-                                        {
-                                            let old_target = route.target.clone();
-                                            let old_mask = route.mask.clone();
-                                            let old_gw = route.gateway.clone();
-                                            let route_params_changed = old_target != target
-                                                || old_mask != mask
-                                                || old_gw != gateway_ip;
-
-                                            route.name = new_name;
-                                            route.target = target;
-                                            route.mask = mask;
-                                            route.gateway = gateway_ip;
-                                            route.adapter_guid =
-                                                Some(selected_gw.adapter_guid.clone());
-                                            route.adapter_name =
-                                                Some(selected_gw.adapter_short_label(lang));
-
-                                            if route.enabled && route_params_changed {
-                                                route.status = RouteStatus::Verifying;
-                                                route.retry_attempts = 1;
-                                                route.next_retry_at = Some(
-                                                    std::time::Instant::now()
-                                                        + crate::config::ROUTE_RETRY_INTERVAL,
-                                                );
-                                                rebuild_task = Some((
-                                                    old_target,
-                                                    old_mask,
-                                                    old_gw,
-                                                    route.clone(),
-                                                    selected_gw.ipv4_if_index,
-                                                ));
-                                            }
+                                    match self.send_ipc(IpcCommand::UpdateRoute {
+                                        id: edit_id,
+                                        name: new_name,
+                                        target,
+                                        mask,
+                                        gateway: gateway_ip,
+                                        adapter_guid: Some(selected_gw.adapter_guid.clone()),
+                                        adapter_name: Some(selected_gw.adapter_short_label(lang)),
+                                    }) {
+                                        Ok(_) => {
+                                            self.editing_route_id = None;
+                                            self.set_success(
+                                                lang.t(
+                                                    "路由配置已更新！",
+                                                    "Route configuration updated!",
+                                                )
+                                                .to_string(),
+                                            );
                                         }
-                                        let _ = save_config(&state.config);
+                                        Err(e) => self.set_error(e),
                                     }
-
-                                    if let Some((old_t, old_m, old_g, new_route, if_idx)) =
-                                        rebuild_task
-                                    {
-                                        thread::spawn(move || {
-                                            let _ = delete_route(&old_t, &old_m, Some(&old_g));
-                                            let _ = add_route(&new_route, Some(if_idx));
-                                        });
-                                    }
-
-                                    self.editing_route_id = None;
-                                    self.set_success(
-                                        lang.t("路由配置已更新！", "Route configuration updated!")
-                                            .to_string(),
-                                    );
                                 }
                             } else {
                                 self.set_error(
@@ -1477,11 +1324,8 @@ impl eframe::App for SimplerouteApp {
             }
         }
 
-        // 仅在窗口可见且本帧未执行隐藏时请求 200ms 后重绘（保证网速/状态顺滑刷新）。
-        // 若窗口已隐藏，绝不留下待处理的重绘请求（详见本函数开头的说明）。
-        if !hiding_this_pass && window_visible.load(Ordering::Relaxed) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(200));
-        }
+        // 保持 250ms 刷新节奏（窗口关闭即退出 UI 子进程，无后台常驻开销）
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
 }
 
@@ -1531,7 +1375,7 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
 }
 
 /// 辅助函数：将 MB 流量智能转换为 MB 或 GB 单位，增强阅读体验。
-fn format_traffic(mb: f64) -> String {
+pub fn format_traffic(mb: f64) -> String {
     if mb >= 1024.0 {
         format!("{:.2} GB", mb / 1024.0)
     } else {
