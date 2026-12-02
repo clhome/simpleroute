@@ -1,7 +1,7 @@
 # Simpleroute - 极简 Windows 静态路由托盘守护工具
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/clhome/bt_simple/master/web/static/img/logo.png" width="360" />
+  <img src="https://raw.githubusercontent.com/clhome/bt_simple/master/%E6%96%87%E6%A1%A3/%E5%BE%A1%E9%A3%8E%E9%9D%A2%E6%9D%BF%E8%AF%B4%E6%98%8E%E4%B9%A6/%E8%AF%B4%E6%98%8E%E4%B9%A6.assets/yflogo.webp" width="360" />
   <h3 align="center">御风 simple route</h3>
   <p align="center">极简 Windows 静态路由托盘守护工具</p>
 
