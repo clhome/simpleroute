@@ -42,6 +42,12 @@ pub struct SimplerouteApp {
     new_cidr: String,
     selected_route_gateway_guid: Option<String>,
 
+    // 已有路由编辑弹窗状态
+    editing_route_id: Option<String>,
+    edit_name: String,
+    edit_cidr: String,
+    edit_gateway_guid: Option<String>,
+
     // 报警阈值的输入缓存（只有点“确认”或回车才写回配置，避免每帧重绑导致输入被覆盖）
     alarm_limit_input: String,
 
@@ -73,6 +79,10 @@ impl SimplerouteApp {
             new_name: String::new(),
             new_cidr: String::new(),
             selected_route_gateway_guid: default_route_gw_guid,
+            editing_route_id: None,
+            edit_name: String::new(),
+            edit_cidr: String::new(),
+            edit_gateway_guid: None,
             alarm_limit_input,
             error_message: None,
             success_message: None,
@@ -146,11 +156,16 @@ impl SimplerouteApp {
     }
 }
 
-/// 精美圆角 Toggle 切换开关小部件
-fn custom_toggle_ui(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+/// 精美圆角 Toggle 切换开关小部件（支持禁用态，禁用时保留悬停提示）
+fn custom_toggle_ui_enabled(ui: &mut egui::Ui, on: &mut bool, interactive: bool) -> egui::Response {
     let desired_size = egui::vec2(38.0, 18.0);
-    let (rect, mut response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
-    if response.clicked() {
+    let sense = if interactive {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, mut response) = ui.allocate_exact_size(desired_size, sense);
+    if interactive && response.clicked() {
         *on = !*on;
         response.mark_changed();
     }
@@ -159,10 +174,18 @@ fn custom_toggle_ui(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
         let how_on = ui.ctx().animate_bool(response.id, *on);
 
         // 交互颜色设计
-        let bg_color = if *on {
+        let bg_color = if !interactive {
+            egui::Color32::from_rgb(48, 48, 56) // 禁用态：暗灰
+        } else if *on {
             egui::Color32::from_rgb(46, 125, 50) // 开启时：典雅森林绿
         } else {
             egui::Color32::from_rgb(70, 70, 80) // 关闭时：现代深灰
+        };
+
+        let knob_color = if interactive {
+            egui::Color32::WHITE
+        } else {
+            egui::Color32::from_rgb(130, 130, 140)
         };
 
         let radius = rect.height() / 2.0;
@@ -171,10 +194,13 @@ fn custom_toggle_ui(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
         // 绘制滑块圆形
         let circle_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
         let center = egui::pos2(circle_x, rect.center().y);
-        ui.painter()
-            .circle_filled(center, radius - 2.0, egui::Color32::WHITE);
+        ui.painter().circle_filled(center, radius - 2.0, knob_color);
     }
     response
+}
+
+fn custom_toggle_ui(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    custom_toggle_ui_enabled(ui, on, true)
 }
 
 impl eframe::App for SimplerouteApp {
@@ -368,65 +394,101 @@ impl eframe::App for SimplerouteApp {
                         };
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let selected_text = current_selected.clone().unwrap_or_else(|| {
-                                let default_wireless = interfaces.iter().find(|i| i.is_wireless && i.is_active);
-                                if let Some(dw) = default_wireless {
-                                    if lang == Language::Zh {
-                                        format!("📶 自动(无线): {}", dw.friendly_name)
-                                    } else {
-                                        format!("📶 Auto(Wifi): {}", dw.friendly_name)
-                                    }
-                                } else if let Some(first_active) = interfaces.iter().find(|i| i.is_active) {
-                                    if lang == Language::Zh {
-                                        format!("🔌 自动(有线): {}", first_active.friendly_name)
-                                    } else {
-                                        format!("🔌 Auto(Wired): {}", first_active.friendly_name)
-                                    }
-                                } else {
-                                    if lang == Language::Zh {
+                            let selected_text = match current_selected.as_deref() {
+                                Some(sel) => interfaces
+                                    .iter()
+                                    .find(|i| i.friendly_name == sel)
+                                    .map(|i| {
+                                        let icon = if i.is_wireless { "📶" } else { "🔌" };
+                                        format!("{} {}", icon, i.display_name)
+                                    })
+                                    .unwrap_or_else(|| sel.to_string()),
+                                None => {
+                                    let default_wireless =
+                                        interfaces.iter().find(|i| i.is_wireless && i.is_active);
+                                    if let Some(dw) = default_wireless {
+                                        if lang == Language::Zh {
+                                            format!("📶 自动(无线): {}", dw.display_name)
+                                        } else {
+                                            format!("📶 Auto(Wifi): {}", dw.display_name)
+                                        }
+                                    } else if let Some(first_active) =
+                                        interfaces.iter().find(|i| i.is_active)
+                                    {
+                                        if lang == Language::Zh {
+                                            format!("🔌 自动(有线): {}", first_active.display_name)
+                                        } else {
+                                            format!("🔌 Auto(Wired): {}", first_active.display_name)
+                                        }
+                                    } else if lang == Language::Zh {
                                         "🔍 自动选择".to_string()
                                     } else {
                                         "🔍 Auto Select".to_string()
                                     }
                                 }
-                            });
+                            };
 
                             egui::ComboBox::new("interface_select", "")
-                                .selected_text(&truncate_str(&selected_text, 16))
+                                .selected_text(truncate_str(&selected_text, 20))
                                 .width(220.0)
                                 .show_ui(ui, |ui| {
                                     let is_default = current_selected.is_none();
-                                    if ui.selectable_label(is_default, lang.t("💡 默认无线网卡优先 (自动)", "💡 Default Wireless Card Priority (Auto)")).clicked() {
+                                    if ui
+                                        .selectable_label(
+                                            is_default,
+                                            lang.t(
+                                                "💡 默认无线网卡优先 (自动)",
+                                                "💡 Default Wireless Card Priority (Auto)",
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
                                         {
                                             let mut state = self.state.write();
                                             state.config.selected_interface_name = None;
                                             let _ = save_config(&state.config);
                                         }
-                                        self.set_success(lang.t("已切换为默认无线网卡优先模式！", "Switched to default wireless card priority mode!").to_string());
+                                        self.set_success(
+                                            lang.t(
+                                                "已切换为默认无线网卡优先模式！",
+                                                "Switched to default wireless card priority mode!",
+                                            )
+                                            .to_string(),
+                                        );
                                     }
 
-                                    ui.separator();
+                                    if !interfaces.is_empty() {
+                                        ui.separator();
+                                    }
 
                                     for interface in interfaces {
                                         let icon = if interface.is_wireless { "📶" } else { "🔌" };
-                                        let status_label = if interface.is_active {
-                                            lang.t("已连接", "Connected")
-                                        } else {
-                                            lang.t("未连接", "Disconnected")
-                                        };
-                                        let label_text = format!("{} {} ({})", icon, interface.friendly_name, status_label);
+                                        let label_text = format!(
+                                            "{} {} ({})",
+                                            icon,
+                                            interface.display_name,
+                                            truncate_str(&interface.friendly_name, 26)
+                                        );
 
-                                        let is_selected = current_selected.as_ref() == Some(&interface.friendly_name);
+                                        let is_selected = current_selected.as_ref()
+                                            == Some(&interface.friendly_name);
                                         if ui.selectable_label(is_selected, label_text).clicked() {
                                             {
                                                 let mut state = self.state.write();
-                                                state.config.selected_interface_name = Some(interface.friendly_name.clone());
+                                                state.config.selected_interface_name =
+                                                    Some(interface.friendly_name.clone());
                                                 let _ = save_config(&state.config);
                                             }
                                             let success_msg = if lang == Language::Zh {
-                                                format!("已成功切换监听网卡为：{}", interface.friendly_name)
+                                                format!(
+                                                    "已成功切换监听网卡为：{}",
+                                                    interface.display_name
+                                                )
                                             } else {
-                                                format!("Successfully switched interface to: {}", interface.friendly_name)
+                                                format!(
+                                                    "Successfully switched interface to: {}",
+                                                    interface.display_name
+                                                )
                                             };
                                             self.set_success(success_msg);
                                         }
@@ -711,6 +773,7 @@ impl eframe::App for SimplerouteApp {
 
             let mut routes_to_delete = Vec::new();
             let mut route_toggle_events = Vec::new();
+            let mut route_to_edit: Option<RouteItem> = None;
 
             egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
                 let mut state = self.state.write();
@@ -793,15 +856,60 @@ impl eframe::App for SimplerouteApp {
 
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         // 删除按钮
-                                        if ui.button(egui::RichText::new("🗑").color(egui::Color32::from_rgb(220, 80, 80))).clicked() {
+                                        if ui
+                                            .button(
+                                                egui::RichText::new("🗑")
+                                                    .color(egui::Color32::from_rgb(220, 80, 80)),
+                                            )
+                                            .on_hover_text(lang.t("删除路由", "Delete Route"))
+                                            .clicked()
+                                        {
                                             routes_to_delete.push(index);
                                         }
 
-                                        ui.add_space(8.0);
+                                        ui.add_space(4.0);
 
-                                        // 开关
-                                        let mut is_enabled = route.enabled;
-                                        if custom_toggle_ui(ui, &mut is_enabled).changed() {
+                                        // 编辑按钮
+                                        if ui
+                                            .button(
+                                                egui::RichText::new("✏")
+                                                    .color(egui::Color32::from_rgb(100, 190, 240)),
+                                            )
+                                            .on_hover_text(lang.t("编辑路由与网关", "Edit Route & Gateway"))
+                                            .clicked()
+                                        {
+                                            route_to_edit = Some(route.clone());
+                                        }
+
+                                        ui.add_space(6.0);
+
+                                        // 开关：若配置的网关当前在系统中不存在，保持无法开启状态并给出悬停提示
+                                        let gw_available =
+                                            crate::is_route_gateway_available(route, &gateways);
+                                        let mut is_enabled = if gw_available {
+                                            route.enabled
+                                        } else {
+                                            false
+                                        };
+                                        let toggle_resp = custom_toggle_ui_enabled(
+                                            ui,
+                                            &mut is_enabled,
+                                            gw_available,
+                                        );
+                                        if !gw_available {
+                                            let tip = if lang == Language::Zh {
+                                                format!(
+                                                    "配置的网关 ({}) 当前不存在或网卡未连接，无法开启。\n请先点击“刷新地址”或点击右侧 ✏ 按钮编辑更换可用网关。",
+                                                    route.gateway
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Configured gateway ({}) is unavailable or offline and cannot be enabled.\nClick Refresh or use ✏ to select an available gateway.",
+                                                    route.gateway
+                                                )
+                                            };
+                                            toggle_resp.on_hover_text(tip);
+                                        } else if toggle_resp.changed() {
                                             route_toggle_events.push((index, is_enabled));
                                         }
                                     });
@@ -812,6 +920,25 @@ impl eframe::App for SimplerouteApp {
                 }
             });
 
+            // 打开编辑弹窗：预填当前路由的别名、CIDR 与对应网关
+            if let Some(edit_item) = route_to_edit {
+                self.editing_route_id = Some(edit_item.id.clone());
+                self.edit_name = edit_item.name.clone();
+                self.edit_cidr = format_cidr(&edit_item.target, &edit_item.mask);
+                self.edit_gateway_guid = edit_item
+                    .adapter_guid
+                    .as_deref()
+                    .and_then(|guid| gateways.iter().find(|g| g.adapter_guid == guid))
+                    .or_else(|| {
+                        gateways
+                            .iter()
+                            .find(|g| g.ipv4_gateway.as_deref() == Some(edit_item.gateway.as_str()))
+                    })
+                    .or_else(|| gateways.iter().find(|g| g.has_ipv4()))
+                    .or_else(|| gateways.first())
+                    .map(|g| g.adapter_guid.clone());
+            }
+
             // 处理路由删除与快捷开关事件（在释放锁后运行系统命令，避免锁竞争死锁）
             if !routes_to_delete.is_empty() || !route_toggle_events.is_empty() {
                 let mut state = self.state.write();
@@ -820,6 +947,9 @@ impl eframe::App for SimplerouteApp {
                 // 处理删除
                 for &index in routes_to_delete.iter().rev() {
                     let route = state.config.routes.remove(index);
+                    if self.editing_route_id.as_deref() == Some(route.id.as_str()) {
+                        self.editing_route_id = None;
+                    }
                     if route.enabled {
                         let target = route.target.clone();
                         let mask = route.mask.clone();
@@ -833,6 +963,12 @@ impl eframe::App for SimplerouteApp {
                 // 处理快捷开关
                 for (index, new_val) in route_toggle_events {
                     if let Some(route) = state.config.routes.get_mut(index) {
+                        if new_val && !crate::is_route_gateway_available(route, &cached_gateways) {
+                            route.enabled = false;
+                            route.status = RouteStatus::Inactive;
+                            route.reset_retry_state();
+                            continue;
+                        }
                         route.enabled = new_val;
                         route.reset_retry_state();
                         if new_val {
@@ -1108,6 +1244,238 @@ impl eframe::App for SimplerouteApp {
                 ui.label(egui::RichText::new(lang.t("邮箱：admin@yftec.top", "Email: admin@yftec.top")).size(10.0).color(egui::Color32::from_rgb(120, 120, 130)));
             });
         });
+
+        // 已有静态路由编辑弹窗（支持修改目标 CIDR、别名与下拉选择出口网关）
+        if let Some(edit_id) = self.editing_route_id.clone() {
+            let gateways = self.state.read().gateways.clone();
+            let mut open = true;
+            let mut save_clicked = false;
+            let mut cancel_clicked = false;
+
+            egui::Window::new(lang.t("✏️ 编辑静态路由", "✏️ Edit Static Route"))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .default_width(400.0)
+                .min_width(380.0)
+                .max_width(420.0)
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(lang.t("路由别名", "Alias")).size(11.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.edit_name)
+                            .hint_text(lang.t("例如 公司测试网络", "e.g. Test Net"))
+                            .desired_width(ui.available_width()),
+                    );
+
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(lang.t("目标 IP / 网段 *", "Target IP / CIDR *"))
+                            .size(11.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.edit_cidr)
+                            .hint_text(lang.t(
+                                "例如 123.0.0.1/32 或 123.0.0.0/24",
+                                "e.g. 123.0.0.1/32 or 123.0.0.0/24",
+                            ))
+                            .desired_width(ui.available_width()),
+                    );
+
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(lang.t("出口网关（下拉选择）*", "Gateway Adapter *"))
+                            .size(11.0),
+                    );
+
+                    let edit_gw_selected_text = self
+                        .edit_gateway_guid
+                        .as_deref()
+                        .and_then(|guid| gateways.iter().find(|g| g.adapter_guid == guid))
+                        .map(|g| g.display_label(lang))
+                        .unwrap_or_else(|| {
+                            lang.t("请选择可用的本机网关", "Select an available gateway")
+                                .to_string()
+                        });
+
+                    egui::ComboBox::new("edit_route_gateway_select", "")
+                        .selected_text(truncate_str(&edit_gw_selected_text, 40))
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            if gateways.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(
+                                        lang.t("未检测到可用网关", "No available gateways"),
+                                    )
+                                    .color(egui::Color32::GRAY),
+                                );
+                            } else {
+                                for gw in &gateways {
+                                    let mut text = gw.display_label(lang);
+                                    if !gw.has_ipv4() {
+                                        text.push_str(lang.t(" (仅 IPv6)", " (IPv6 only)"));
+                                    }
+                                    let is_selected = self.edit_gateway_guid.as_deref()
+                                        == Some(gw.adapter_guid.as_str());
+                                    if ui.selectable_label(is_selected, text).clicked() {
+                                        self.edit_gateway_guid = Some(gw.adapter_guid.clone());
+                                    }
+                                }
+                            }
+                        });
+
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(lang.t(" 保存修改 ", " Save "))
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(egui::Color32::from_rgb(13, 71, 161)),
+                                )
+                                .clicked()
+                            {
+                                save_clicked = true;
+                            }
+                            ui.add_space(6.0);
+                            if ui
+                                .button(egui::RichText::new(lang.t("取消", "Cancel")).size(12.0))
+                                .clicked()
+                            {
+                                cancel_clicked = true;
+                            }
+                        });
+                    });
+                });
+
+            if !open || cancel_clicked {
+                self.editing_route_id = None;
+            } else if save_clicked {
+                match parse_cidr_v4(&self.edit_cidr) {
+                    Err(err) => self.set_error(err),
+                    Ok((target, mask, prefix_len)) => {
+                        let selected_gw = self
+                            .edit_gateway_guid
+                            .as_deref()
+                            .and_then(|guid| gateways.iter().find(|g| g.adapter_guid == guid));
+
+                        if let Some(selected_gw) = selected_gw {
+                            if let Some(gateway_ip) = selected_gw.ipv4_gateway.clone() {
+                                let mut new_name = self.edit_name.trim().to_string();
+                                if new_name.is_empty() {
+                                    new_name = if lang == Language::Zh {
+                                        format!("路由-{}/{}", target, prefix_len)
+                                    } else {
+                                        format!("Route-{}/{}", target, prefix_len)
+                                    };
+                                }
+
+                                // 查重：排除正在编辑的这条路由本身
+                                let duplicate = self.state.read().config.routes.iter().any(|r| {
+                                    r.id != edit_id && r.target == target && r.mask == mask
+                                });
+                                if duplicate {
+                                    let err_msg = if lang == Language::Zh {
+                                        format!(
+                                            "目标网段 {}/{} 已存在于其他路由配置中",
+                                            target, prefix_len
+                                        )
+                                    } else {
+                                        format!(
+                                            "Target {}/{} already exists in another route",
+                                            target, prefix_len
+                                        )
+                                    };
+                                    self.set_error(err_msg);
+                                } else {
+                                    let mut rebuild_task: Option<(
+                                        String,
+                                        String,
+                                        String,
+                                        RouteItem,
+                                        u32,
+                                    )> = None;
+                                    {
+                                        let mut state = self.state.write();
+                                        if let Some(route) =
+                                            state.config.routes.iter_mut().find(|r| r.id == edit_id)
+                                        {
+                                            let old_target = route.target.clone();
+                                            let old_mask = route.mask.clone();
+                                            let old_gw = route.gateway.clone();
+                                            let route_params_changed = old_target != target
+                                                || old_mask != mask
+                                                || old_gw != gateway_ip;
+
+                                            route.name = new_name;
+                                            route.target = target;
+                                            route.mask = mask;
+                                            route.gateway = gateway_ip;
+                                            route.adapter_guid =
+                                                Some(selected_gw.adapter_guid.clone());
+                                            route.adapter_name =
+                                                Some(selected_gw.adapter_short_label(lang));
+
+                                            if route.enabled && route_params_changed {
+                                                route.status = RouteStatus::Verifying;
+                                                route.retry_attempts = 1;
+                                                route.next_retry_at = Some(
+                                                    std::time::Instant::now()
+                                                        + crate::config::ROUTE_RETRY_INTERVAL,
+                                                );
+                                                rebuild_task = Some((
+                                                    old_target,
+                                                    old_mask,
+                                                    old_gw,
+                                                    route.clone(),
+                                                    selected_gw.ipv4_if_index,
+                                                ));
+                                            }
+                                        }
+                                        let _ = save_config(&state.config);
+                                    }
+
+                                    if let Some((old_t, old_m, old_g, new_route, if_idx)) =
+                                        rebuild_task
+                                    {
+                                        thread::spawn(move || {
+                                            let _ = delete_route(&old_t, &old_m, Some(&old_g));
+                                            let _ = add_route(&new_route, Some(if_idx));
+                                        });
+                                    }
+
+                                    self.editing_route_id = None;
+                                    self.set_success(
+                                        lang.t("路由配置已更新！", "Route configuration updated!")
+                                            .to_string(),
+                                    );
+                                }
+                            } else {
+                                self.set_error(
+                                    lang.t(
+                                        "所选网卡当前仅有 IPv6 网关，无法承载 IPv4 静态路由",
+                                        "Selected adapter only has an IPv6 gateway and cannot route IPv4 targets",
+                                    )
+                                    .to_string(),
+                                );
+                            }
+                        } else {
+                            self.set_error(
+                                lang.t(
+                                    "请先选择一个可用的出口网关",
+                                    "Please select an available gateway adapter",
+                                )
+                                .to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
 
         // 仅在窗口可见且本帧未执行隐藏时请求 200ms 后重绘（保证网速/状态顺滑刷新）。
         // 若窗口已隐藏，绝不留下待处理的重绘请求（详见本函数开头的说明）。

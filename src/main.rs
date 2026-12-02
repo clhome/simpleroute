@@ -160,6 +160,18 @@ pub struct GatewayRefreshSummary {
     pub default_metric_error: Option<String>,
 }
 
+/// 判断一条静态路由所配置的网关在当前本机活跃网卡列表中是否存在（IPv4）
+pub fn is_route_gateway_available(route: &RouteItem, gateways: &[GatewayOption]) -> bool {
+    if let Some(ref guid) = route.adapter_guid {
+        return gateways
+            .iter()
+            .any(|g| &g.adapter_guid == guid && g.has_ipv4());
+    }
+    gateways
+        .iter()
+        .any(|g| g.ipv4_gateway.as_deref() == Some(route.gateway.as_str()))
+}
+
 /// 根据路由绑定的网卡 GUID 查找当前 IPv4 接口索引
 pub fn resolve_route_if_index(route: &RouteItem, gateways: &[GatewayOption]) -> Option<u32> {
     if let Some(ref guid) = route.adapter_guid {
@@ -179,7 +191,7 @@ pub fn refresh_gateways_and_sync(
     force_apply_default_metric: bool,
 ) -> GatewayRefreshSummary {
     let gateways = discover_gateways();
-    let interfaces = list_network_interfaces();
+    let interfaces = list_network_interfaces(&gateways);
     let mut active_default = detect_active_default_ipv4_adapter(&gateways);
 
     let mut routes_to_rebuild: Vec<(String, String, String, RouteItem, Option<u32>)> = Vec::new();
@@ -242,6 +254,14 @@ pub fn refresh_gateways_and_sync(
                     }
                 }
             }
+
+            // 如果配置的网关当前在系统中不存在，保持关闭（不可开启）状态
+            if route.enabled && !is_route_gateway_available(route, &gateways) {
+                route.enabled = false;
+                route.status = RouteStatus::Inactive;
+                route.reset_retry_state();
+                config_changed = true;
+            }
         }
 
         if let Some(ref pref) = preferred_default_guid {
@@ -296,7 +316,7 @@ fn main() -> eframe::Result {
 
     // 启动时先行扫描本机网卡与最新网关
     let initial_gateways = discover_gateways();
-    let initial_interfaces = list_network_interfaces();
+    let initial_interfaces = list_network_interfaces(&initial_gateways);
 
     // 载入持久化配置
     let mut config = load_config();
@@ -389,8 +409,17 @@ fn main() -> eframe::Result {
     let initial_active_default = detect_active_default_ipv4_adapter(&initial_gateways);
 
     // 程序启动时，自动尝试重新添加所有之前开启的静态路由，实现“断线/重启自动恢复”
+    // 若配置的网关在当前系统中不存在，则保持不可开启（关闭）状态，避免无效重试
+    let mut startup_disabled_changed = false;
     for route in config.routes.iter_mut() {
         if route.enabled {
+            if !is_route_gateway_available(route, &initial_gateways) {
+                route.enabled = false;
+                route.status = RouteStatus::Inactive;
+                route.reset_retry_state();
+                startup_disabled_changed = true;
+                continue;
+            }
             route.status = RouteStatus::Verifying;
             // 启动时立即下发第 1 次，之后按 10 分钟节奏重试
             route.retry_attempts = 1;
@@ -405,6 +434,9 @@ fn main() -> eframe::Result {
             route.status = RouteStatus::Inactive;
             route.reset_retry_state();
         }
+    }
+    if startup_disabled_changed {
+        let _ = save_config(&config);
     }
 
     // 初始化全局共享状态
@@ -610,11 +642,12 @@ fn main() -> eframe::Result {
             let ctx_for_monitor = egui_ctx.clone();
 
             thread::spawn(move || {
-                let init_selected = {
+                let (init_selected, init_luids) = {
                     let state = state_for_monitor.read();
-                    state.config.selected_interface_name.clone()
+                    let luids: Vec<u64> = state.gateways.iter().map(|g| g.luid).collect();
+                    (state.config.selected_interface_name.clone(), luids)
                 };
-                let mut calculator = SpeedCalculator::new(init_selected);
+                let mut calculator = SpeedCalculator::new(init_selected, &init_luids);
                 let mut last_alarm_time: Option<Instant> = None;
 
                 // 获取系统的语言
@@ -632,17 +665,19 @@ fn main() -> eframe::Result {
                 };
 
                 loop {
-                    let (alarm_enabled, alarm_limit, selected_name) = {
+                    let (alarm_enabled, alarm_limit, selected_name, gateway_luids) = {
                         let state = state_for_monitor.read();
+                        let luids: Vec<u64> = state.gateways.iter().map(|g| g.luid).collect();
                         (
                             state.config.enable_alarm,
                             state.config.alarm_limit_mb,
                             state.config.selected_interface_name.clone(),
+                            luids,
                         )
                     };
 
-                    // 刷新计算网卡总流量速度，传入选中的网卡名称
-                    let (rx_speed, tx_speed) = calculator.update(selected_name);
+                    // 刷新计算网卡总流量速度，传入选中的网卡名称与带网关网卡 LUID 列表
+                    let (rx_speed, tx_speed) = calculator.update(selected_name, &gateway_luids);
 
                     let mut config_save_needed = false;
 
