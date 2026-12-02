@@ -58,29 +58,103 @@ fn run_hidden_command(args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// 添加静态路由：route add <target> mask <mask> <gateway>
-pub fn add_route(route: &RouteItem) -> Result<(), String> {
+/// 将目标 IP 与点分十进制掩码格式化为 CIDR 字符串（如 `123.0.0.0/24`）
+pub fn format_cidr(target: &str, mask: &str) -> String {
+    match mask_to_prefix_len(mask) {
+        Some(len) => format!("{}/{}", target.trim(), len),
+        None => format!("{} ({})", target.trim(), mask.trim()),
+    }
+}
+
+/// 解析 IPv4 CIDR 输入（支持 `123.0.0.1/32`、`123.0.0.0/24` 或省略掩码的纯 IP `123.0.0.1`）
+///
+/// 返回 `(归一化后的网络地址, 点分十进制掩码, 前缀长度)`；
+/// 禁止 `0.0.0.0/0`（默认路由应通过“默认出口网关”配置）。
+pub fn parse_cidr_v4(input: &str) -> Result<(String, String, u8), String> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        return Err("目标 IP / 网段不能为空".to_string());
+    }
+
+    let (ip_part, prefix_len) = match raw.split_once('/') {
+        Some((ip_str, prefix_str)) => {
+            if prefix_str.contains('/') {
+                return Err("CIDR 格式不正确，示例：123.0.0.1/32 或 123.0.0.0/24".to_string());
+            }
+            let len: u8 = prefix_str
+                .trim()
+                .parse()
+                .map_err(|_| "子网前缀长度必须是 0~32 的整数".to_string())?;
+            if len > 32 {
+                return Err("IPv4 子网前缀长度不能大于 32".to_string());
+            }
+            (ip_str.trim(), len)
+        }
+        None => (raw, 32u8),
+    };
+
+    let ip = Ipv4Addr::from_str(ip_part)
+        .map_err(|_| "目标 IP 地址格式不正确，请使用 IPv4 格式（如 123.0.0.1/32）".to_string())?;
+
+    if prefix_len == 0 && ip.is_unspecified() {
+        return Err("0.0.0.0/0 为默认路由，请通过上方“默认出口网关”进行配置".to_string());
+    }
+    if prefix_len == 0 {
+        return Err("前缀长度不能为 0，请使用 1~32 之间的前缀长度".to_string());
+    }
+
+    let mask_bits: u32 = if prefix_len == 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - prefix_len)
+    };
+    let network_ip = Ipv4Addr::from(u32::from(ip) & mask_bits);
+    let mask_str = Ipv4Addr::from(mask_bits).to_string();
+
+    Ok((network_ip.to_string(), mask_str, prefix_len))
+}
+
+/// 添加静态路由：route add <target> mask <mask> <gateway> [IF <if_index>]
+pub fn add_route(route: &RouteItem, if_index: Option<u32>) -> Result<(), String> {
     let target = route.target.trim();
     let mask = route.mask.trim();
     let gateway = route.gateway.trim();
 
     validate_route_params(target, mask, gateway)?;
 
-    // 运行 route add 命令
-    match run_hidden_command(&["add", target, "mask", mask, gateway]) {
+    // 若已解析出有效接口索引，附带 IF 参数避免多网卡歧义
+    let if_str = if_index.filter(|&idx| idx > 0).map(|idx| idx.to_string());
+    let result = match if_str.as_deref() {
+        Some(idx) => run_hidden_command(&["add", target, "mask", mask, gateway, "IF", idx]),
+        None => run_hidden_command(&["add", target, "mask", mask, gateway]),
+    };
+
+    match result {
         Ok(_) => Ok(()),
         Err(e) => Err(format!("添加路由失败: {}", e)),
     }
 }
 
-/// 删除静态路由：route delete <target>
-pub fn delete_route(target_ip: &str) -> Result<(), String> {
+/// 精确删除静态路由：优先带掩码和网关，避免误删同目标不同掩码的其他路由
+pub fn delete_route(target_ip: &str, mask: &str, gateway: Option<&str>) -> Result<(), String> {
     let target = target_ip.trim();
+    let mask = mask.trim();
     if Ipv4Addr::from_str(target).is_err() {
         return Err("无效的目标 IP 地址，删除终止".to_string());
     }
 
-    match run_hidden_command(&["delete", target]) {
+    let has_valid_mask = Ipv4Addr::from_str(mask).is_ok();
+    let valid_gw = gateway
+        .map(str::trim)
+        .filter(|g| !g.is_empty() && Ipv4Addr::from_str(g).is_ok());
+
+    let res = match (has_valid_mask, valid_gw) {
+        (true, Some(gw)) => run_hidden_command(&["delete", target, "mask", mask, gw]),
+        (true, None) => run_hidden_command(&["delete", target, "mask", mask]),
+        (false, _) => run_hidden_command(&["delete", target]),
+    };
+
+    match res {
         Ok(_) => Ok(()),
         Err(e) => Err(format!("删除路由失败: {}", e)),
     }
@@ -90,7 +164,11 @@ pub fn delete_route(target_ip: &str) -> Result<(), String> {
 fn mask_to_prefix_len(mask: &str) -> Option<u8> {
     let bits = u32::from(Ipv4Addr::from_str(mask.trim()).ok()?);
     let ones = bits.leading_ones() as u8;
-    let expected = if ones == 0 { 0 } else { u32::MAX << (32 - ones) };
+    let expected = if ones == 0 {
+        0
+    } else {
+        u32::MAX << (32 - ones)
+    };
     (bits == expected).then_some(ones)
 }
 
@@ -122,7 +200,11 @@ pub fn check_route_active(target: &str, mask: &str, gateway: &str) -> bool {
     };
 
     let mut table: *mut MIB_IPFORWARD_TABLE2 = ptr::null_mut();
-    if unsafe { GetIpForwardTable2(2 /* AF_INET */, &mut table) } != 0 || table.is_null() {
+    if unsafe {
+        GetIpForwardTable2(2 /* AF_INET */, &mut table)
+    } != 0
+        || table.is_null()
+    {
         return false;
     }
 
@@ -195,7 +277,7 @@ pub fn scan_existing_routes() -> Vec<(String, String, String)> {
                 if g_ip == Ipv4Addr::new(127, 0, 0, 1) {
                     continue;
                 }
-                
+
                 // 5. 过滤本地直连路由（在活动路由中，当网关是物理网卡接口 IP 时为直连路由）
                 if parts.len() >= 5 {
                     let interface = parts[3];
@@ -211,7 +293,10 @@ pub fn scan_existing_routes() -> Vec<(String, String, String)> {
                 let g_str = gateway.to_string();
 
                 // 去重
-                if !routes.iter().any(|(t, m, g)| t == &t_str && m == &m_str && g == &g_str) {
+                if !routes
+                    .iter()
+                    .any(|(t, m, g)| t == &t_str && m == &m_str && g == &g_str)
+                {
                     routes.push((t_str, m_str, g_str));
                 }
             }
@@ -219,4 +304,48 @@ pub fn scan_existing_routes() -> Vec<(String, String, String)> {
     }
 
     routes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_cidr_v4_single_host_and_plain_ip() {
+        assert_eq!(
+            parse_cidr_v4("123.0.0.1/32").unwrap(),
+            ("123.0.0.1".to_string(), "255.255.255.255".to_string(), 32)
+        );
+        assert_eq!(
+            parse_cidr_v4("123.0.0.1").unwrap(),
+            ("123.0.0.1".to_string(), "255.255.255.255".to_string(), 32)
+        );
+    }
+
+    #[test]
+    fn test_parse_cidr_v4_subnet_and_normalization() {
+        assert_eq!(
+            parse_cidr_v4("123.0.0.0/24").unwrap(),
+            ("123.0.0.0".to_string(), "255.255.255.0".to_string(), 24)
+        );
+        // 主机位非零时自动归一化为网络地址
+        assert_eq!(
+            parse_cidr_v4("123.0.0.55/24").unwrap(),
+            ("123.0.0.0".to_string(), "255.255.255.0".to_string(), 24)
+        );
+    }
+
+    #[test]
+    fn test_parse_cidr_v4_rejects_default_and_invalid() {
+        assert!(parse_cidr_v4("0.0.0.0/0").is_err());
+        assert!(parse_cidr_v4("123.0.0.1/33").is_err());
+        assert!(parse_cidr_v4("not-an-ip/24").is_err());
+        assert!(parse_cidr_v4("").is_err());
+    }
+
+    #[test]
+    fn test_format_cidr() {
+        assert_eq!(format_cidr("123.0.0.1", "255.255.255.255"), "123.0.0.1/32");
+        assert_eq!(format_cidr("123.0.0.0", "255.255.255.0"), "123.0.0.0/24");
+    }
 }

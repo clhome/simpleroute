@@ -1,20 +1,29 @@
 use eframe::egui;
-use std::net::Ipv4Addr;
-use std::str::FromStr;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
-use std::thread;
 use parking_lot::RwLock;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::thread;
 
-use crate::config::{save_config, RouteItem, RouteStatus, AppConfig};
-use crate::route_manager::{add_route, delete_route};
+use crate::config::{AppConfig, RouteItem, RouteStatus, save_config};
+use crate::gateway::{
+    GatewayOption, apply_default_gateway_metric, detect_active_default_ipv4_adapter,
+};
 use crate::locale::Language;
+use crate::route_manager::{add_route, delete_route, format_cidr, parse_cidr_v4};
+use crate::traffic::InterfaceInfo;
 
 // 共享的应用程序状态
 pub struct SharedState {
     pub config: AppConfig,
     pub current_rx_speed: f64,
     pub current_tx_speed: f64,
+    /// 本机识别到的活跃网卡网关列表（启动、开窗、手动刷新与后台巡检时更新）
+    pub gateways: Vec<GatewayOption>,
+    /// 当前系统实际最优的 IPv4 默认出口网卡 GUID
+    pub active_default_adapter_guid: Option<String>,
+    /// 缓存的非回环网卡列表，供流量统计下拉选择复用
+    pub interfaces: Vec<InterfaceInfo>,
     pub show_window_requested: Arc<std::sync::atomic::AtomicBool>,
     pub exit_requested: Arc<std::sync::atomic::AtomicBool>,
     /// 主窗口当前是否“应当可见”。
@@ -27,39 +36,43 @@ pub struct SharedState {
 
 pub struct SimplerouteApp {
     pub state: Arc<RwLock<SharedState>>,
-    
+
     // 临时输入表单变量
     new_name: String,
-    new_target: String,
-    new_mask: String,
-    new_gateway: String,
+    new_cidr: String,
+    selected_route_gateway_guid: Option<String>,
 
     // 报警阈值的输入缓存（只有点“确认”或回车才写回配置，避免每帧重绑导致输入被覆盖）
     alarm_limit_input: String,
-    
+
     error_message: Option<String>,
     success_message: Option<String>,
     message_timer: f64,
-    
+
     logo_texture: Option<egui::TextureHandle>, // 缓存公司 Logo 图像纹理
-    
+
     _tray: tray_icon::TrayIcon, // 用来维持托盘的生命周期，加下划线避免 unused 警告
-    last_tooltip_text: String, // 缓存上次设置的托盘 Tooltip，避免每一帧重复调用
-    first_frame_hidden: bool,  // 是否已在第一帧强制进行隐藏，以实现静默启动
+    last_tooltip_text: String,  // 缓存上次设置的托盘 Tooltip，避免每一帧重复调用
+    first_frame_hidden: bool,   // 是否已在第一帧强制进行隐藏，以实现静默启动
 }
 
 impl SimplerouteApp {
     pub fn new(state: Arc<RwLock<SharedState>>, tray: tray_icon::TrayIcon) -> Self {
-        let alarm_limit_input = {
+        let (alarm_limit_input, default_route_gw_guid) = {
             let state = state.read();
-            format!("{:.1}", state.config.alarm_limit_mb)
+            let first_v4 = state
+                .gateways
+                .iter()
+                .find(|g| g.has_ipv4())
+                .or_else(|| state.gateways.first())
+                .map(|g| g.adapter_guid.clone());
+            (format!("{:.1}", state.config.alarm_limit_mb), first_v4)
         };
         Self {
             state,
             new_name: String::new(),
-            new_target: String::new(),
-            new_mask: "255.255.255.255".to_string(), // 默认为单主机掩码
-            new_gateway: String::new(),
+            new_cidr: String::new(),
+            selected_route_gateway_guid: default_route_gw_guid,
             alarm_limit_input,
             error_message: None,
             success_message: None,
@@ -90,7 +103,11 @@ impl SimplerouteApp {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("❌").size(14.0));
-                        ui.label(egui::RichText::new(err).color(egui::Color32::WHITE).size(13.0));
+                        ui.label(
+                            egui::RichText::new(err)
+                                .color(egui::Color32::WHITE)
+                                .size(13.0),
+                        );
                     });
                 });
             ui.add_space(8.0);
@@ -105,7 +122,11 @@ impl SimplerouteApp {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("✅").size(14.0));
-                        ui.label(egui::RichText::new(msg).color(egui::Color32::WHITE).size(13.0));
+                        ui.label(
+                            egui::RichText::new(msg)
+                                .color(egui::Color32::WHITE)
+                                .size(13.0),
+                        );
                     });
                 });
             ui.add_space(8.0);
@@ -136,12 +157,12 @@ fn custom_toggle_ui(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
 
     if ui.is_rect_visible(rect) {
         let how_on = ui.ctx().animate_bool(response.id, *on);
-        
+
         // 交互颜色设计
         let bg_color = if *on {
             egui::Color32::from_rgb(46, 125, 50) // 开启时：典雅森林绿
         } else {
-            egui::Color32::from_rgb(70, 70, 80)  // 关闭时：现代深灰
+            egui::Color32::from_rgb(70, 70, 80) // 关闭时：现代深灰
         };
 
         let radius = rect.height() / 2.0;
@@ -150,7 +171,8 @@ fn custom_toggle_ui(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
         // 绘制滑块圆形
         let circle_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
         let center = egui::pos2(circle_x, rect.center().y);
-        ui.painter().circle_filled(center, radius - 2.0, egui::Color32::WHITE);
+        ui.painter()
+            .circle_filled(center, radius - 2.0, egui::Color32::WHITE);
     }
     response
 }
@@ -176,23 +198,26 @@ impl eframe::App for SimplerouteApp {
         }
 
         // 懒加载公司 logo 纹理
-        let logo_tex = self.logo_texture.get_or_insert_with(|| {
-            let png_bytes = include_bytes!("img/logo32.png");
-            let decoder = png::Decoder::new(&png_bytes[..]);
-            let mut reader = decoder.read_info().unwrap();
-            let mut buf = vec![0; reader.output_buffer_size()];
-            let info = reader.next_frame(&mut buf).unwrap();
-            let rgba = buf[..info.buffer_size()].to_vec();
-            
-            ctx.load_texture(
-                "logo32",
-                egui::ColorImage::from_rgba_unmultiplied(
-                    [info.width as usize, info.height as usize],
-                    &rgba,
-                ),
-                Default::default()
-            )
-        }).clone();
+        let logo_tex = self
+            .logo_texture
+            .get_or_insert_with(|| {
+                let png_bytes = include_bytes!("img/logo32.png");
+                let decoder = png::Decoder::new(&png_bytes[..]);
+                let mut reader = decoder.read_info().unwrap();
+                let mut buf = vec![0; reader.output_buffer_size()];
+                let info = reader.next_frame(&mut buf).unwrap();
+                let rgba = buf[..info.buffer_size()].to_vec();
+
+                ctx.load_texture(
+                    "logo32",
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [info.width as usize, info.height as usize],
+                        &rgba,
+                    ),
+                    Default::default(),
+                )
+            })
+            .clone();
 
         // 拦截点击右上角“关闭”按钮事件：取消窗口真正的退出关闭，改为仅将其隐藏（移出屏幕）
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -254,8 +279,14 @@ impl eframe::App for SimplerouteApp {
 
             match lang {
                 // 压缩字数以完美适配 Windows 托盘单行显示阈值，避免系统强制换行
-                Language::Zh => format!("御风 simpleroute 今日流量：{}（{}）", today_traffic_str, diff_percent_str),
-                Language::En => format!("YF simpleroute Today: {} ({})", today_traffic_str, diff_percent_str),
+                Language::Zh => format!(
+                    "御风 simpleroute 今日流量：{}（{}）",
+                    today_traffic_str, diff_percent_str
+                ),
+                Language::En => format!(
+                    "YF simpleroute Today: {} ({})",
+                    today_traffic_str, diff_percent_str
+                ),
             }
         };
 
@@ -273,7 +304,7 @@ impl eframe::App for SimplerouteApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             let dt = ui.input(|i| i.stable_dt) as f64;
-            
+
             // 顶部自定义精美无边框标题栏 (嵌入公司专属图标，支持视口平滑拖拽)
             let header_response = egui::Frame::none()
                 .fill(egui::Color32::from_rgb(26, 26, 32))
@@ -291,7 +322,7 @@ impl eframe::App for SimplerouteApp {
                         // 标题名称
                         ui.label(egui::RichText::new("Simpleroute").strong().color(egui::Color32::from_rgb(0, 180, 216)).size(14.0));
                         ui.label(egui::RichText::new(lang.t("静态路由托盘管理器", "Tray Manager")).size(11.0).color(egui::Color32::from_rgb(130, 130, 140)));
-                        
+
                         // 窗口操作按钮：关闭按钮 (隐藏到托盘)
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             // 关闭按钮：字号放大并扩展 Hitbox 交互感应热区至 24x24 像素，显著提升点击命中率
@@ -330,13 +361,13 @@ impl eframe::App for SimplerouteApp {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(lang.t("⚡ 网卡实时流量统计", "⚡ Real-time Network Traffic")).size(13.0).strong().color(egui::Color32::from_rgb(200, 200, 210)));
-                        
-                        let current_selected = {
-                            self.state.read().config.selected_interface_name.clone()
+
+                        let (current_selected, interfaces) = {
+                            let s = self.state.read();
+                            (s.config.selected_interface_name.clone(), s.interfaces.clone())
                         };
-                        
+
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let interfaces = crate::traffic::list_network_interfaces();
                             let selected_text = current_selected.clone().unwrap_or_else(|| {
                                 let default_wireless = interfaces.iter().find(|i| i.is_wireless && i.is_active);
                                 if let Some(dw) = default_wireless {
@@ -359,7 +390,7 @@ impl eframe::App for SimplerouteApp {
                                     }
                                 }
                             });
-                            
+
                             egui::ComboBox::new("interface_select", "")
                                 .selected_text(&truncate_str(&selected_text, 16))
                                 .width(220.0)
@@ -373,9 +404,9 @@ impl eframe::App for SimplerouteApp {
                                         }
                                         self.set_success(lang.t("已切换为默认无线网卡优先模式！", "Switched to default wireless card priority mode!").to_string());
                                     }
-                                    
+
                                     ui.separator();
-                                    
+
                                     for interface in interfaces {
                                         let icon = if interface.is_wireless { "📶" } else { "🔌" };
                                         let status_label = if interface.is_active {
@@ -384,7 +415,7 @@ impl eframe::App for SimplerouteApp {
                                             lang.t("未连接", "Disconnected")
                                         };
                                         let label_text = format!("{} {} ({})", icon, interface.friendly_name, status_label);
-                                        
+
                                         let is_selected = current_selected.as_ref() == Some(&interface.friendly_name);
                                         if ui.selectable_label(is_selected, label_text).clicked() {
                                             {
@@ -404,7 +435,7 @@ impl eframe::App for SimplerouteApp {
                         });
                     });
                     ui.add_space(6.0);
-                    
+
                     ui.columns(2, |columns| {
                         // 接收流量卡片
                         egui::Frame::none()
@@ -416,7 +447,7 @@ impl eframe::App for SimplerouteApp {
                                 ui.add_space(4.0);
                                 ui.label(egui::RichText::new(format!("{:.2} Mbps", rx_speed * 8.0)).size(20.0).strong().color(egui::Color32::from_rgb(0, 180, 160)));
                             });
-                        
+
                         // 发送流量卡片
                         egui::Frame::none()
                             .fill(egui::Color32::from_rgb(40, 32, 45))
@@ -489,7 +520,190 @@ impl eframe::App for SimplerouteApp {
                     }
                 });
 
-            ui.add_space(10.0);
+            ui.add_space(8.0);
+
+            // 第一点五区域：默认网络出口网关配置 & 手动刷新地址
+            let (gateways, configured_default_guid, active_default_guid) = {
+                let s = self.state.read();
+                (
+                    s.gateways.clone(),
+                    s.config.default_gateway_adapter_guid.clone(),
+                    s.active_default_adapter_guid.clone(),
+                )
+            };
+
+            // 若当前表单选中的网关不在最新列表中，自动回退到第一个可用 IPv4 网关
+            if self
+                .selected_route_gateway_guid
+                .as_ref()
+                .is_none_or(|guid| !gateways.iter().any(|g| &g.adapter_guid == guid))
+            {
+                self.selected_route_gateway_guid = gateways
+                    .iter()
+                    .find(|g| g.has_ipv4())
+                    .or_else(|| gateways.first())
+                    .map(|g| g.adapter_guid.clone());
+            }
+
+            let mut default_gateway_action: Option<Option<String>> = None;
+            let mut refresh_clicked = false;
+
+            egui::Frame::none()
+                .fill(egui::Color32::from_rgb(26, 26, 32))
+                .rounding(8.0)
+                .inner_margin(10.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(lang.t("🌐 默认出口网关", "🌐 Default Gateway"))
+                                .size(12.5)
+                                .strong()
+                                .color(egui::Color32::from_rgb(200, 200, 210)),
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let refresh_btn = ui.button(
+                                egui::RichText::new(lang.t("🔄 刷新地址", "🔄 Refresh"))
+                                    .size(11.0)
+                                    .color(egui::Color32::from_rgb(0, 200, 230)),
+                            );
+                            if refresh_btn.clicked() {
+                                refresh_clicked = true;
+                            }
+                        });
+                    });
+
+                    ui.add_space(6.0);
+
+                    let default_selected_text = match configured_default_guid.as_deref() {
+                        None => lang
+                            .t("💡 系统自动（恢复默认跃点）", "💡 System Auto (Automatic Metric)")
+                            .to_string(),
+                        Some(guid) => gateways
+                            .iter()
+                            .find(|g| g.adapter_guid == guid)
+                            .map(|g| g.display_label(lang))
+                            .unwrap_or_else(|| {
+                                lang.t("⚠ 已配置网卡当前未连接", "⚠ Configured adapter offline")
+                                    .to_string()
+                            }),
+                    };
+
+                    egui::ComboBox::new("default_gateway_select", "")
+                        .selected_text(truncate_str(&default_selected_text, 44))
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    configured_default_guid.is_none(),
+                                    lang.t(
+                                        "💡 系统自动（恢复默认跃点）",
+                                        "💡 System Auto (Automatic Metric)",
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                default_gateway_action = Some(None);
+                            }
+
+                            if !gateways.is_empty() {
+                                ui.separator();
+                            }
+
+                            for gw in &gateways {
+                                let mut text = gw.display_label(lang);
+                                if !gw.has_ipv4() {
+                                    text.push_str(lang.t(" (仅 IPv6)", " (IPv6 only)"));
+                                }
+                                let is_selected = configured_default_guid.as_deref()
+                                    == Some(gw.adapter_guid.as_str());
+                                if ui.selectable_label(is_selected, text).clicked() {
+                                    default_gateway_action = Some(Some(gw.adapter_guid.clone()));
+                                }
+                            }
+                        });
+
+                    ui.add_space(4.0);
+                    let active_text = match active_default_guid.as_deref().and_then(|guid| {
+                        gateways.iter().find(|g| g.adapter_guid == guid)
+                    }) {
+                        Some(gw) => match lang {
+                            Language::Zh => format!("当前实际默认出口：{}", gw.display_label(lang)),
+                            Language::En => format!("Active Default Gateway: {}", gw.display_label(lang)),
+                        },
+                        None => lang
+                            .t("当前未检测到可用的 IPv4 默认网关", "No active IPv4 default gateway detected")
+                            .to_string(),
+                    };
+                    ui.label(
+                        egui::RichText::new(active_text)
+                            .size(10.5)
+                            .color(egui::Color32::from_rgb(135, 145, 160)),
+                    );
+                });
+
+            if refresh_clicked {
+                let summary = crate::refresh_gateways_and_sync(&self.state, true);
+                if let Some(err) = summary.default_metric_error {
+                    self.set_error(err);
+                } else if !summary.updated_route_names.is_empty() {
+                    let msg = if lang == Language::Zh {
+                        format!(
+                            "已刷新 {} 个网关，并自动更新 {} 条路由的动态网关",
+                            summary.gateway_count,
+                            summary.updated_route_names.len()
+                        )
+                    } else {
+                        format!(
+                            "Refreshed {} gateway(s) and synced {} dynamic route(s)",
+                            summary.gateway_count,
+                            summary.updated_route_names.len()
+                        )
+                    };
+                    self.set_success(msg);
+                } else {
+                    let msg = if lang == Language::Zh {
+                        format!("已刷新本机网关地址，共识别 {} 个活跃网关", summary.gateway_count)
+                    } else {
+                        format!("Refreshed gateways: {} active gateway(s) found", summary.gateway_count)
+                    };
+                    self.set_success(msg);
+                }
+            }
+
+            if let Some(target_guid) = default_gateway_action {
+                match apply_default_gateway_metric(target_guid.as_deref(), &gateways) {
+                    Ok(()) => {
+                        let new_active = detect_active_default_ipv4_adapter(&gateways);
+                        {
+                            let mut s = self.state.write();
+                            s.config.default_gateway_adapter_guid = target_guid.clone();
+                            s.active_default_adapter_guid = new_active;
+                            let _ = save_config(&s.config);
+                        }
+                        let msg = match target_guid.as_deref().and_then(|guid| {
+                            gateways.iter().find(|g| g.adapter_guid == guid)
+                        }) {
+                            Some(gw) => match lang {
+                                Language::Zh => format!("默认出口已切换为：{}", gw.display_label(lang)),
+                                Language::En => format!("Default gateway set to: {}", gw.display_label(lang)),
+                            },
+                            None => lang
+                                .t(
+                                    "默认出口已恢复为系统自动跃点模式",
+                                    "Default gateway restored to automatic metric",
+                                )
+                                .to_string(),
+                        };
+                        self.set_success(msg);
+                    }
+                    Err(e) => {
+                        self.set_error(e);
+                    }
+                }
+            }
+
+            ui.add_space(8.0);
 
             // 第二区域：静态路由管理列表
             ui.label(egui::RichText::new(lang.t("📌 静态路由配置列表", "📌 Static Route Configurations")).size(13.0).strong().color(egui::Color32::from_rgb(200, 200, 210)));
@@ -498,7 +712,7 @@ impl eframe::App for SimplerouteApp {
             let mut routes_to_delete = Vec::new();
             let mut route_toggle_events = Vec::new();
 
-            egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
                 let mut state = self.state.write();
                 let routes = &mut state.config.routes;
 
@@ -527,7 +741,7 @@ impl eframe::App for SimplerouteApp {
                                     ui.vertical(|ui| {
                                         ui.horizontal(|ui| {
                                             ui.label(egui::RichText::new(&route.name).size(13.0).strong().color(egui::Color32::WHITE));
-                                            
+
                                             // 生效状态小药丸
                                             match route.status {
                                                 RouteStatus::Inactive => {
@@ -541,7 +755,7 @@ impl eframe::App for SimplerouteApp {
                                                 }
                                                 RouteStatus::Failed(ref err) => {
                                                     let label = ui.label(egui::RichText::new(lang.t(" ❌ 失败 ", " ❌ Failed ")).size(10.0).background_color(egui::Color32::from_rgb(198, 40, 40)).color(egui::Color32::WHITE));
-                                                    
+
                                                     let err_text = if lang == Language::Zh {
                                                         let err_zh = if err.contains("验证失败: 活跃路由表中未找到匹配条目") {
                                                             "验证失败: 活跃路由表中未找到匹配条目"
@@ -562,10 +776,17 @@ impl eframe::App for SimplerouteApp {
                                             }
                                         });
                                         ui.add_space(2.0);
+                                        let cidr_text = format_cidr(&route.target, &route.mask);
+                                        let gw_text = match route.adapter_name.as_deref() {
+                                            Some(name) if !name.is_empty() => {
+                                                format!("{} ({})", name, route.gateway)
+                                            }
+                                            _ => route.gateway.clone(),
+                                        };
                                         let detail_text = if lang == Language::Zh {
-                                            format!("目标: {}  掩码: {}  网关: {}", route.target, route.mask, route.gateway)
+                                            format!("目标: {}  网关: {}", cidr_text, gw_text)
                                         } else {
-                                            format!("Target: {}  Mask: {}  Gateway: {}", route.target, route.mask, route.gateway)
+                                            format!("Target: {}  Gateway: {}", cidr_text, gw_text)
                                         };
                                         ui.label(egui::RichText::new(detail_text).size(11.0).color(egui::Color32::from_rgb(170, 170, 180)));
                                     });
@@ -594,14 +815,17 @@ impl eframe::App for SimplerouteApp {
             // 处理路由删除与快捷开关事件（在释放锁后运行系统命令，避免锁竞争死锁）
             if !routes_to_delete.is_empty() || !route_toggle_events.is_empty() {
                 let mut state = self.state.write();
-                
+                let cached_gateways = state.gateways.clone();
+
                 // 处理删除
                 for &index in routes_to_delete.iter().rev() {
                     let route = state.config.routes.remove(index);
                     if route.enabled {
                         let target = route.target.clone();
+                        let mask = route.mask.clone();
+                        let gw = route.gateway.clone();
                         thread::spawn(move || {
-                            let _ = delete_route(&target);
+                            let _ = delete_route(&target, &mask, Some(&gw));
                         });
                     }
                 }
@@ -612,31 +836,43 @@ impl eframe::App for SimplerouteApp {
                         route.enabled = new_val;
                         route.reset_retry_state();
                         if new_val {
+                            // 启用前优先同步绑定网卡的最新动态 IPv4 网关
+                            if let Some(ref guid) = route.adapter_guid {
+                                if let Some(gw) = cached_gateways.iter().find(|g| &g.adapter_guid == guid) {
+                                    if let Some(ref latest_v4) = gw.ipv4_gateway {
+                                        route.gateway = latest_v4.clone();
+                                    }
+                                    route.adapter_name = Some(gw.adapter_short_label(lang));
+                                }
+                            }
                             // 立即下发第 1 次；若未生效，后续由监控线程按“10 分钟一次、共 3 次”重试
                             route.status = RouteStatus::Verifying;
                             route.retry_attempts = 1;
                             route.next_retry_at =
                                 Some(std::time::Instant::now() + crate::config::ROUTE_RETRY_INTERVAL);
                             let route_clone = route.clone();
+                            let if_idx = crate::resolve_route_if_index(route, &cached_gateways);
                             thread::spawn(move || {
-                                let _ = add_route(&route_clone);
+                                let _ = add_route(&route_clone, if_idx);
                             });
                         } else {
                             route.status = RouteStatus::Inactive;
                             let target = route.target.clone();
+                            let mask = route.mask.clone();
+                            let gw = route.gateway.clone();
                             thread::spawn(move || {
-                                let _ = delete_route(&target);
+                                let _ = delete_route(&target, &mask, Some(&gw));
                             });
                         }
                     }
                 }
-                
+
                 let _ = save_config(&state.config);
             }
 
             ui.add_space(8.0);
 
-            // 第三区域：配置快捷添加表单
+            // 第三区域：配置快捷添加表单（CIDR + 网卡网关下拉选择）
             egui::Frame::none()
                 .fill(egui::Color32::from_rgb(26, 26, 32))
                 .rounding(8.0)
@@ -647,22 +883,60 @@ impl eframe::App for SimplerouteApp {
 
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.label(egui::RichText::new(lang.t("目标 IP *", "Target IP *")).size(10.0));
-                            ui.add(egui::TextEdit::singleline(&mut self.new_target).hint_text(lang.t("例如 3.3.3.3", "e.g. 3.3.3.3")).desired_width(100.0));
+                            ui.label(egui::RichText::new(lang.t("目标 IP / 网段 *", "Target IP / CIDR *")).size(10.0));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_cidr)
+                                    .hint_text(lang.t("例如 123.0.0.1/32 或 123.0.0.0/24", "e.g. 123.0.0.1/32 or 123.0.0.0/24"))
+                                    .desired_width(240.0),
+                            );
                         });
-                        ui.vertical(|ui| {
-                            ui.label(egui::RichText::new(lang.t("子网掩码 *", "Netmask *")).size(10.0));
-                            ui.add(egui::TextEdit::singleline(&mut self.new_mask).hint_text(lang.t("例如 255.255.255.255", "e.g. 255.255.255.255")).desired_width(100.0));
-                        });
-                        ui.vertical(|ui| {
-                            ui.label(egui::RichText::new(lang.t("目标网关 *", "Gateway *")).size(10.0));
-                            ui.add(egui::TextEdit::singleline(&mut self.new_gateway).hint_text(lang.t("例如 10.39.165.114", "e.g. 10.39.165.114")).desired_width(100.0));
-                        });
+                        ui.add_space(8.0);
                         ui.vertical(|ui| {
                             ui.label(egui::RichText::new(lang.t("路由别名", "Alias")).size(10.0));
-                            ui.add(egui::TextEdit::singleline(&mut self.new_name).hint_text(lang.t("例如 公司测试网络", "e.g. Test Net")).desired_width(100.0));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_name)
+                                    .hint_text(lang.t("例如 公司测试网络", "e.g. Test Net"))
+                                    .desired_width(180.0),
+                            );
                         });
                     });
+
+                    ui.add_space(6.0);
+
+                    ui.label(egui::RichText::new(lang.t("出口网关（按网卡自动识别）*", "Gateway Adapter *")).size(10.0));
+                    let route_gw_selected_text = self
+                        .selected_route_gateway_guid
+                        .as_deref()
+                        .and_then(|guid| gateways.iter().find(|g| g.adapter_guid == guid))
+                        .map(|g| g.display_label(lang))
+                        .unwrap_or_else(|| {
+                            lang.t("请点击上方“刷新地址”识别本机网关", "Click Refresh to detect gateways")
+                                .to_string()
+                        });
+
+                    egui::ComboBox::new("route_gateway_select", "")
+                        .selected_text(truncate_str(&route_gw_selected_text, 44))
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            if gateways.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(lang.t("未检测到可用网关", "No available gateways"))
+                                        .color(egui::Color32::GRAY),
+                                );
+                            } else {
+                                for gw in &gateways {
+                                    let mut text = gw.display_label(lang);
+                                    if !gw.has_ipv4() {
+                                        text.push_str(lang.t(" (仅 IPv6)", " (IPv6 only)"));
+                                    }
+                                    let is_selected = self.selected_route_gateway_guid.as_deref()
+                                        == Some(gw.adapter_guid.as_str());
+                                    if ui.selectable_label(is_selected, text).clicked() {
+                                        self.selected_route_gateway_guid = Some(gw.adapter_guid.clone());
+                                    }
+                                }
+                            }
+                        });
 
                     ui.add_space(8.0);
 
@@ -677,56 +951,81 @@ impl eframe::App for SimplerouteApp {
 
                     ui.vertical_centered_justified(|ui| {
                         if ui.add(add_button).clicked() {
-                            let target = self.new_target.trim().to_string();
-                            let mask = self.new_mask.trim().to_string();
-                            let gateway = self.new_gateway.trim().to_string();
+                            let (target, mask, prefix_len) = match parse_cidr_v4(&self.new_cidr) {
+                                Ok(parsed) => parsed,
+                                Err(err) => {
+                                    self.set_error(err);
+                                    return;
+                                }
+                            };
+
+                            let Some(selected_gw) = self
+                                .selected_route_gateway_guid
+                                .as_deref()
+                                .and_then(|guid| gateways.iter().find(|g| g.adapter_guid == guid))
+                            else {
+                                self.set_error(
+                                    lang.t(
+                                        "请先选择一个可用的出口网关",
+                                        "Please select an available gateway adapter",
+                                    )
+                                    .to_string(),
+                                );
+                                return;
+                            };
+
+                            let Some(gateway_ip) = selected_gw.ipv4_gateway.clone() else {
+                                self.set_error(
+                                    lang.t(
+                                        "所选网卡当前仅有 IPv6 网关，无法承载 IPv4 静态路由",
+                                        "Selected adapter only has an IPv6 gateway and cannot route IPv4 targets",
+                                    )
+                                    .to_string(),
+                                );
+                                return;
+                            };
+
                             let mut name = self.new_name.trim().to_string();
-
-                            if target.is_empty() || mask.is_empty() || gateway.is_empty() {
-                                self.set_error(lang.t("必填项 (*) 不能为空", "Required fields (*) cannot be empty").to_string());
-                                return;
-                            }
-
-                            if Ipv4Addr::from_str(&target).is_err() {
-                                self.set_error(lang.t("目标 IP 地址格式不合法", "Invalid Target IP format").to_string());
-                                return;
-                            }
-                            if Ipv4Addr::from_str(&mask).is_err() {
-                                self.set_error(lang.t("子网掩码格式不合法", "Invalid Netmask format").to_string());
-                                return;
-                            }
-                            if Ipv4Addr::from_str(&gateway).is_err() {
-                                self.set_error(lang.t("网关地址格式不合法", "Invalid Gateway IP format").to_string());
-                                return;
-                            }
-
                             if name.is_empty() {
                                 name = if lang == Language::Zh {
-                                    format!("路由-{}", target)
+                                    format!("路由-{}/{}", target, prefix_len)
                                 } else {
-                                    format!("Route-{}", target)
+                                    format!("Route-{}/{}", target, prefix_len)
                                 };
                             }
 
-                            // 1. 检查目标 IP 是否已存在，防止重复添加
-                            let exists = self.state.read().config.routes.iter().any(|r| r.target == target);
+                            // 1. 检查相同目标网段 (target + mask) 是否已存在，防止重复添加
+                            let exists = self
+                                .state
+                                .read()
+                                .config
+                                .routes
+                                .iter()
+                                .any(|r| r.target == target && r.mask == mask);
                             if exists {
                                 let err_msg = if lang == Language::Zh {
-                                    format!("目标 IP {} 已经存在配置列表中", target)
+                                    format!("目标网段 {}/{} 已经存在配置列表中", target, prefix_len)
                                 } else {
-                                    format!("Target IP {} already exists in the configurations", target)
+                                    format!("Target {}/{} already exists in the configurations", target, prefix_len)
                                 };
                                 self.set_error(err_msg);
                                 return;
                             }
 
-                            // 2. 构造新路由项
+                            // 2. 构造新路由项（绑定网卡 GUID，支持动态 IP 自动同步）
                             let new_item = RouteItem {
-                                id: format!("{}-{}", target.replace(".", "-"), chrono::Local::now().timestamp_millis()),
+                                id: format!(
+                                    "{}-{}-{}",
+                                    target.replace('.', "-"),
+                                    prefix_len,
+                                    chrono::Local::now().timestamp_millis()
+                                ),
                                 name,
                                 target,
                                 mask,
-                                gateway,
+                                gateway: gateway_ip,
+                                adapter_guid: Some(selected_gw.adapter_guid.clone()),
+                                adapter_name: Some(selected_gw.adapter_short_label(lang)),
                                 enabled: false,
                                 status: RouteStatus::Inactive,
                                 retry_attempts: 0,
@@ -741,10 +1040,8 @@ impl eframe::App for SimplerouteApp {
                             }
 
                             // 4. 清除临时输入并显示成功提示
-                            self.new_target.clear();
+                            self.new_cidr.clear();
                             self.new_name.clear();
-                            self.new_gateway.clear();
-                            self.new_mask = "255.255.255.255".to_string();
 
                             self.set_success(lang.t("静态路由配置已成功添加到本地！", "Static route config added successfully!").to_string());
                         }
@@ -779,18 +1076,18 @@ impl eframe::App for SimplerouteApp {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(lang.t("今日流量: ", "Today: ")).size(10.0).color(egui::Color32::from_rgb(160, 160, 170)));
                 ui.label(egui::RichText::new(format_traffic(today_traffic)).size(10.5).strong().color(egui::Color32::WHITE));
-                
+
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new("|").size(10.0).color(egui::Color32::from_rgb(60, 60, 70)));
                 ui.add_space(6.0);
-                
+
                 ui.label(egui::RichText::new(lang.t("昨日流量: ", "Yesterday: ")).size(10.0).color(egui::Color32::from_rgb(160, 160, 170)));
                 ui.label(egui::RichText::new(format_traffic(yesterday_traffic)).size(10.5).strong().color(egui::Color32::WHITE));
-                
+
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new("|").size(10.0).color(egui::Color32::from_rgb(60, 60, 70)));
                 ui.add_space(6.0);
-                
+
                 ui.label(egui::RichText::new(lang.t("环比对比: ", "Change: ")).size(10.0).color(egui::Color32::from_rgb(160, 160, 170)));
                 ui.label(egui::RichText::new(diff_text).size(10.5).strong().color(diff_color));
             });
@@ -827,9 +1124,9 @@ pub fn setup_chinese_font(ctx: &egui::Context) {
     // 常用 Windows 中文字体系统路径
     let font_paths = [
         "C:\\Windows\\Fonts\\msyh.ttc",   // 微软雅黑
-        "C:\\Windows\\Fonts\\msyh.ttf",    // 微软雅黑 (旧)
-        "C:\\Windows\\Fonts\\simsun.ttc",   // 宋体
-        "C:\\Windows\\Fonts\\simsun.ttf",    // 宋体 (旧)
+        "C:\\Windows\\Fonts\\msyh.ttf",   // 微软雅黑 (旧)
+        "C:\\Windows\\Fonts\\simsun.ttc", // 宋体
+        "C:\\Windows\\Fonts\\simsun.ttf", // 宋体 (旧)
     ];
 
     let mut loaded = false;
@@ -873,4 +1170,3 @@ fn format_traffic(mb: f64) -> String {
         format!("{:.2} MB", mb)
     }
 }
-

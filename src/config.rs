@@ -29,6 +29,12 @@ pub struct RouteItem {
     pub target: String,
     pub mask: String,
     pub gateway: String,
+    /// 绑定的出口网卡稳定标识（Adapter GUID）；动态 IP 场景下每次刷新自动跟随该网卡最新网关
+    #[serde(default)]
+    pub adapter_guid: Option<String>,
+    /// 绑定网卡的友好名称快照（例如 "无线局域网适配器 WLAN"），网卡断开时仍可清晰展示
+    #[serde(default)]
+    pub adapter_name: Option<String>,
     pub enabled: bool,
     #[serde(skip)]
     pub status: RouteStatus,
@@ -54,13 +60,16 @@ pub struct AppConfig {
     pub alarm_limit_mb: f64, // 流量报警限值，界面单位为 Mbps
     pub enable_alarm: bool,  // 是否开启流量报警
     pub selected_interface_name: Option<String>, // 用户选中的网卡名称，None表示默认选择
-    
+    /// 默认网络出口绑定的网卡 GUID；None 表示跟随系统自动跃点
     #[serde(default)]
-    pub today_traffic_mb: f64,       // 今日总流量，单位 MB
+    pub default_gateway_adapter_guid: Option<String>,
+
     #[serde(default)]
-    pub yesterday_traffic_mb: f64,   // 昨日总流量，单位 MB
+    pub today_traffic_mb: f64, // 今日总流量，单位 MB
     #[serde(default)]
-    pub last_traffic_date: String,   // 上次统计流量的日期
+    pub yesterday_traffic_mb: f64, // 昨日总流量，单位 MB
+    #[serde(default)]
+    pub last_traffic_date: String, // 上次统计流量的日期
 }
 
 impl Default for AppConfig {
@@ -70,6 +79,7 @@ impl Default for AppConfig {
             alarm_limit_mb: 100.0, // 默认 100 Mbps
             enable_alarm: false,   // 默认关闭报警
             selected_interface_name: None,
+            default_gateway_adapter_guid: None,
             today_traffic_mb: 0.0,
             yesterday_traffic_mb: 0.0,
             last_traffic_date: String::new(),

@@ -1,6 +1,8 @@
 use std::ptr;
 use std::time::Instant;
-use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
+};
 
 // Windows 系统回环网卡类型常量值为 24
 const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
@@ -14,8 +16,8 @@ pub struct TrafficStats {
 #[derive(Debug, Clone, PartialEq)]
 pub struct InterfaceInfo {
     pub friendly_name: String, // 友好描述名称，例如 "Intel(R) Wi-Fi 6E AX210"
-    pub is_wireless: bool,    // 是否是无线网卡
-    pub is_active: bool,      // 是否处于连接活跃状态 (OperStatus == 1)
+    pub is_wireless: bool,     // 是否是无线网卡
+    pub is_active: bool,       // 是否处于连接活跃状态 (OperStatus == 1)
 }
 
 /// 列出当前系统除回环网卡之外的所有可用网卡
@@ -38,7 +40,11 @@ pub fn list_network_interfaces() -> Vec<InterfaceInfo> {
 
             // 过滤回环网卡 (Type == 24)
             if row.Type != IF_TYPE_SOFTWARE_LOOPBACK {
-                let desc_len = row.Description.iter().position(|&c| c == 0).unwrap_or(row.Description.len());
+                let desc_len = row
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(row.Description.len());
                 let friendly_name = String::from_utf16_lossy(&row.Description[..desc_len]);
 
                 list.push(InterfaceInfo {
@@ -81,7 +87,11 @@ pub fn get_interface_traffic(selected_name: Option<&str>) -> Result<TrafficStats
                 let row_ptr = first_row_ptr.add(i as usize);
                 let row = &*row_ptr;
 
-                let desc_len = row.Description.iter().position(|&c| c == 0).unwrap_or(row.Description.len());
+                let desc_len = row
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(row.Description.len());
                 let friendly_name = String::from_utf16_lossy(&row.Description[..desc_len]);
 
                 if friendly_name == target_name {
