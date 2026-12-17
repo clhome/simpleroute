@@ -4,10 +4,12 @@ use std::process::Command;
 use std::ptr;
 use std::str::FromStr;
 
+use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
+    CreateIpForwardEntry2, DeleteIpForwardEntry2, FreeMibTable, GetBestInterfaceEx,
+    GetIpForwardTable2, InitializeIpForwardEntry, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
 };
-use windows_sys::Win32::Networking::WinSock::SOCKADDR_INET;
+use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR, SOCKADDR_IN, SOCKADDR_INET};
 
 use crate::config::RouteItem;
 
@@ -114,7 +116,37 @@ pub fn parse_cidr_v4(input: &str) -> Result<(String, String, u8), String> {
     Ok((network_ip.to_string(), mask_str, prefix_len))
 }
 
-/// 添加静态路由：route add <target> mask <mask> <gateway> [IF <if_index>]
+/// 将 IPv4 地址写入 `SOCKADDR_INET`
+fn v4_to_sockaddr_inet(ip: Ipv4Addr) -> SOCKADDR_INET {
+    let mut sa: SOCKADDR_INET = unsafe { std::mem::zeroed() };
+    sa.si_family = AF_INET;
+    sa.Ipv4.sin_family = AF_INET;
+    sa.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(ip.octets());
+    sa
+}
+
+/// 当未提供接口索引时，通过 Win32 `GetBestInterfaceEx` 查找到达网关的最优 IPv4 接口索引
+fn resolve_best_if_index_for_gateway(gateway_ip: Ipv4Addr) -> Option<u32> {
+    let mut sin: SOCKADDR_IN = unsafe { std::mem::zeroed() };
+    sin.sin_family = AF_INET;
+    sin.sin_addr.S_un.S_addr = u32::from_ne_bytes(gateway_ip.octets());
+
+    let mut best_if_index = 0u32;
+    let ret = unsafe {
+        GetBestInterfaceEx(
+            (&sin as *const SOCKADDR_IN) as *const SOCKADDR,
+            &mut best_if_index,
+        )
+    };
+    if ret == NO_ERROR && best_if_index > 0 {
+        Some(best_if_index)
+    } else {
+        None
+    }
+}
+
+/// 添加静态路由：优先使用 Win32 原生 `CreateIpForwardEntry2`（零子进程，< 0.1ms），
+/// 异常时自动回退到 `route add` 命令兜底。
 pub fn add_route(route: &RouteItem, if_index: Option<u32>) -> Result<(), String> {
     let target = route.target.trim();
     let mask = route.mask.trim();
@@ -122,7 +154,34 @@ pub fn add_route(route: &RouteItem, if_index: Option<u32>) -> Result<(), String>
 
     validate_route_params(target, mask, gateway)?;
 
-    // 若已解析出有效接口索引，附带 IF 参数避免多网卡歧义
+    if let (Ok(target_ip), Ok(gateway_ip), Some(prefix_len)) = (
+        Ipv4Addr::from_str(target),
+        Ipv4Addr::from_str(gateway),
+        mask_to_prefix_len(mask),
+    ) {
+        let resolved_if = if_index
+            .filter(|&idx| idx > 0)
+            .or_else(|| resolve_best_if_index_for_gateway(gateway_ip));
+
+        if let Some(idx) = resolved_if {
+            let mut row: MIB_IPFORWARD_ROW2 = unsafe { std::mem::zeroed() };
+            unsafe {
+                InitializeIpForwardEntry(&mut row);
+            }
+            row.InterfaceIndex = idx;
+            row.DestinationPrefix.Prefix = v4_to_sockaddr_inet(target_ip);
+            row.DestinationPrefix.PrefixLength = prefix_len;
+            row.NextHop = v4_to_sockaddr_inet(gateway_ip);
+            row.Metric = 1;
+
+            let ret = unsafe { CreateIpForwardEntry2(&row) };
+            if ret == NO_ERROR || ret == ERROR_OBJECT_ALREADY_EXISTS {
+                return Ok(());
+            }
+        }
+    }
+
+    // 兜底：若原生 API 未命中（如非连续掩码或极少数驱动差异），回退到 route.exe
     let if_str = if_index.filter(|&idx| idx > 0).map(|idx| idx.to_string());
     let result = match if_str.as_deref() {
         Some(idx) => run_hidden_command(&["add", target, "mask", mask, gateway, "IF", idx]),
@@ -135,20 +194,66 @@ pub fn add_route(route: &RouteItem, if_index: Option<u32>) -> Result<(), String>
     }
 }
 
-/// 精确删除静态路由：优先带掩码和网关，避免误删同目标不同掩码的其他路由
+/// 精确删除静态路由：优先通过 `GetIpForwardTable2` + `DeleteIpForwardEntry2` 直接从内核删除，
+/// 避免启动子进程，且不误删同目标不同掩码/网关的其他路由。
 pub fn delete_route(target_ip: &str, mask: &str, gateway: Option<&str>) -> Result<(), String> {
     let target = target_ip.trim();
     let mask = mask.trim();
-    if Ipv4Addr::from_str(target).is_err() {
+    let Ok(target_v4) = Ipv4Addr::from_str(target) else {
         return Err("无效的目标 IP 地址，删除终止".to_string());
-    }
+    };
 
-    let has_valid_mask = Ipv4Addr::from_str(mask).is_ok();
     let valid_gw = gateway
         .map(str::trim)
-        .filter(|g| !g.is_empty() && Ipv4Addr::from_str(g).is_ok());
+        .filter(|g| !g.is_empty())
+        .and_then(|g| Ipv4Addr::from_str(g).ok());
 
-    let res = match (has_valid_mask, valid_gw) {
+    if let Some(prefix_len) = mask_to_prefix_len(mask) {
+        let mut table: *mut MIB_IPFORWARD_TABLE2 = ptr::null_mut();
+        if unsafe { GetIpForwardTable2(AF_INET, &mut table) } == NO_ERROR && !table.is_null() {
+            let mut matched_rows: Vec<MIB_IPFORWARD_ROW2> = Vec::new();
+            unsafe {
+                let num_entries = (*table).NumEntries as usize;
+                let first_row_ptr = &(*table).Table[0] as *const MIB_IPFORWARD_ROW2;
+                for i in 0..num_entries {
+                    let row = &*first_row_ptr.add(i);
+                    if row.DestinationPrefix.PrefixLength != prefix_len {
+                        continue;
+                    }
+                    if sockaddr_inet_to_v4(&row.DestinationPrefix.Prefix) != Some(target_v4) {
+                        continue;
+                    }
+                    if let Some(gw_v4) = valid_gw
+                        && sockaddr_inet_to_v4(&row.NextHop) != Some(gw_v4)
+                    {
+                        continue;
+                    }
+                    matched_rows.push(*row);
+                }
+                FreeMibTable(table as *mut std::ffi::c_void);
+            }
+
+            if matched_rows.is_empty() {
+                return Ok(());
+            }
+
+            let mut all_ok = true;
+            for row in &matched_rows {
+                let ret = unsafe { DeleteIpForwardEntry2(row) };
+                if ret != NO_ERROR && ret != ERROR_NOT_FOUND {
+                    all_ok = false;
+                }
+            }
+            if all_ok {
+                return Ok(());
+            }
+        }
+    }
+
+    // 兜底：原生删除未完全成功时回退到 route delete
+    let has_valid_mask = Ipv4Addr::from_str(mask).is_ok();
+    let gw_str = valid_gw.map(|g| g.to_string());
+    let res = match (has_valid_mask, gw_str.as_deref()) {
         (true, Some(gw)) => run_hidden_command(&["delete", target, "mask", mask, gw]),
         (true, None) => run_hidden_command(&["delete", target, "mask", mask]),
         (false, _) => run_hidden_command(&["delete", target]),
@@ -184,54 +289,62 @@ fn sockaddr_inet_to_v4(sa: &SOCKADDR_INET) -> Option<Ipv4Addr> {
     }
 }
 
-/// 同步检查路由表中是否已存在对应路由
-///
-/// 直接读取内核 IPv4 路由表（GetIpForwardTable2），单次约 0.05ms；
-/// 旧实现每次都启动一个 `route print -4` 子进程（实测 250~330ms 墙钟 / 65~95ms CPU），
-/// 常驻运行时每秒每条路由重复一次，是 CPU 占用的主要来源之一。
-pub fn check_route_active(target: &str, mask: &str, gateway: &str) -> bool {
-    let (Ok(target_ip), Ok(gateway_ip), Some(prefix_len)) = (
-        Ipv4Addr::from_str(target.trim()),
-        Ipv4Addr::from_str(gateway.trim()),
-        mask_to_prefix_len(mask),
-    ) else {
-        // 参数非法（如非连续掩码）时视为未生效，交由上层状态机处理
-        return false;
-    };
+/// 单次读取的内核 IPv4 路由表快照，供健康检查循环内批量复用（避免每条路由重复拷贝内核表）
+#[derive(Debug, Default)]
+pub struct RouteTableSnapshot {
+    entries: Vec<(Ipv4Addr, u8, Ipv4Addr)>,
+}
 
-    let mut table: *mut MIB_IPFORWARD_TABLE2 = ptr::null_mut();
-    if unsafe {
-        GetIpForwardTable2(2 /* AF_INET */, &mut table)
-    } != 0
-        || table.is_null()
-    {
-        return false;
-    }
-
-    let mut found = false;
-    unsafe {
-        let num_entries = (*table).NumEntries as usize;
-        let first_row_ptr = &(*table).Table[0] as *const MIB_IPFORWARD_ROW2;
-
-        for i in 0..num_entries {
-            let row = &*first_row_ptr.add(i);
-            if row.DestinationPrefix.PrefixLength != prefix_len {
-                continue;
-            }
-            if sockaddr_inet_to_v4(&row.DestinationPrefix.Prefix) != Some(target_ip) {
-                continue;
-            }
-            if sockaddr_inet_to_v4(&row.NextHop) != Some(gateway_ip) {
-                continue;
-            }
-            found = true;
-            break;
+impl RouteTableSnapshot {
+    /// 单次调用 `GetIpForwardTable2` 采集当前系统全部 IPv4 路由条目
+    pub fn capture() -> Self {
+        let mut table: *mut MIB_IPFORWARD_TABLE2 = ptr::null_mut();
+        if unsafe { GetIpForwardTable2(AF_INET, &mut table) } != NO_ERROR || table.is_null() {
+            return Self::default();
         }
 
-        FreeMibTable(table as *mut std::ffi::c_void);
+        let mut entries = Vec::new();
+        unsafe {
+            let num_entries = (*table).NumEntries as usize;
+            entries.reserve(num_entries);
+            let first_row_ptr = &(*table).Table[0] as *const MIB_IPFORWARD_ROW2;
+
+            for i in 0..num_entries {
+                let row = &*first_row_ptr.add(i);
+                if let (Some(dest), Some(next_hop)) = (
+                    sockaddr_inet_to_v4(&row.DestinationPrefix.Prefix),
+                    sockaddr_inet_to_v4(&row.NextHop),
+                ) {
+                    entries.push((dest, row.DestinationPrefix.PrefixLength, next_hop));
+                }
+            }
+
+            FreeMibTable(table as *mut std::ffi::c_void);
+        }
+
+        Self { entries }
     }
 
-    found
+    /// 检查快照中是否存在完全匹配的静态路由条目
+    pub fn contains(&self, target: &str, mask: &str, gateway: &str) -> bool {
+        let (Ok(target_ip), Ok(gateway_ip), Some(prefix_len)) = (
+            Ipv4Addr::from_str(target.trim()),
+            Ipv4Addr::from_str(gateway.trim()),
+            mask_to_prefix_len(mask),
+        ) else {
+            return false;
+        };
+
+        self.entries
+            .iter()
+            .any(|&(t, p, g)| t == target_ip && p == prefix_len && g == gateway_ip)
+    }
+}
+
+/// 同步检查路由表中是否已存在对应路由（单条查询便捷包装）
+#[allow(dead_code)]
+pub fn check_route_active(target: &str, mask: &str, gateway: &str) -> bool {
+    RouteTableSnapshot::capture().contains(target, mask, gateway)
 }
 
 /// 获取当前系统路由表中的所有手工添加静态路由，并过滤回环、广播、组播和直连网卡路由
@@ -347,5 +460,27 @@ mod tests {
     fn test_format_cidr() {
         assert_eq!(format_cidr("123.0.0.1", "255.255.255.255"), "123.0.0.1/32");
         assert_eq!(format_cidr("123.0.0.0", "255.255.255.0"), "123.0.0.0/24");
+    }
+
+    #[test]
+    fn test_route_table_snapshot_contains() {
+        let snapshot = RouteTableSnapshot {
+            entries: vec![
+                (
+                    Ipv4Addr::new(104, 194, 72, 178),
+                    32,
+                    Ipv4Addr::new(10, 172, 229, 43),
+                ),
+                (
+                    Ipv4Addr::new(10, 20, 0, 0),
+                    16,
+                    Ipv4Addr::new(192, 168, 100, 1),
+                ),
+            ],
+        };
+        assert!(snapshot.contains("104.194.72.178", "255.255.255.255", "10.172.229.43"));
+        assert!(snapshot.contains("10.20.0.0", "255.255.0.0", "192.168.100.1"));
+        assert!(!snapshot.contains("104.194.72.178", "255.255.255.255", "192.168.100.1"));
+        assert!(!snapshot.contains("invalid", "255.255.255.255", "10.172.229.43"));
     }
 }

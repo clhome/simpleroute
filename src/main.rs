@@ -11,7 +11,7 @@ mod traffic;
 use parking_lot::{Mutex, RwLock};
 use std::net::TcpListener;
 use std::process::{Child, Command};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,8 +23,8 @@ use crate::config::{
     ROUTE_MAX_ATTEMPTS, ROUTE_RETRY_INTERVAL, RouteItem, RouteStatus, load_config, save_config,
 };
 use crate::gateway::{
-    GatewayOption, apply_default_gateway_metric, detect_active_default_ipv4_adapter,
-    discover_gateways,
+    GatewayOption, NetworkChangeWatcher, apply_default_gateway_metric,
+    detect_active_default_ipv4_adapter, diff_gateways, discover_gateways,
 };
 use crate::gui::{SharedState, SimplerouteApp, format_traffic};
 use crate::ipc::{
@@ -32,7 +32,7 @@ use crate::ipc::{
     generate_session_token, read_request, write_response,
 };
 use crate::locale::Language;
-use crate::route_manager::{add_route, check_route_active, delete_route};
+use crate::route_manager::{RouteTableSnapshot, add_route, delete_route, format_cidr};
 use crate::traffic::{SpeedCalculator, list_network_interfaces};
 
 /// 从内嵌 PNG 解码系统托盘图标
@@ -158,25 +158,160 @@ fn build_snapshot(state: &Arc<RwLock<SharedState>>) -> StateSnapshot {
     }
 }
 
+/// 守护进程单实例互斥锁守卫，防止重复启动多个托盘实例竞争配置与路由表
+#[cfg(target_os = "windows")]
+struct SingleInstanceGuard {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(target_os = "windows")]
+impl SingleInstanceGuard {
+    fn acquire() -> Option<Self> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+
+        let name: Vec<u16> = std::ffi::OsStr::new("Local\\SimplerouteDaemonSingletonMutex")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            if handle == 0 {
+                return None;
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(handle);
+                return None;
+            }
+            Some(Self { handle })
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// 异步在系统右下角弹出桌面通知气泡（通过单条后台队列串行派发，避免阻塞主循环或 IPC）
+fn show_notification(title: &str, body: &str, timeout_ms: i32) {
+    static NOTIFY_TX: OnceLock<mpsc::Sender<(String, String, i32)>> = OnceLock::new();
+    let tx = NOTIFY_TX.get_or_init(|| {
+        let (sender, receiver) = mpsc::channel::<(String, String, i32)>();
+        let _ = thread::Builder::new()
+            .name("notify-worker".to_string())
+            .spawn(move || {
+                while let Ok((t, b, ms)) = receiver.recv() {
+                    let _ = notify_rust::Notification::new()
+                        .summary(&t)
+                        .body(&b)
+                        .timeout(ms)
+                        .show();
+                }
+            });
+        sender
+    });
+    let _ = tx.send((title.to_string(), body.to_string(), timeout_ms));
+}
+
+/// 判断一条未启用的静态路由是否关联到本次新上线或网关变更的 IPv4 网络接口
+pub fn match_changed_gateway_for_route<'a>(
+    route: &RouteItem,
+    changed_ipv4_gateways: &[&'a GatewayOption],
+) -> Option<&'a GatewayOption> {
+    if let Some(ref guid) = route.adapter_guid {
+        return changed_ipv4_gateways
+            .iter()
+            .copied()
+            .find(|g| &g.adapter_guid == guid && g.has_ipv4());
+    }
+    changed_ipv4_gateways
+        .iter()
+        .copied()
+        .find(|g| g.ipv4_gateway.as_deref() == Some(route.gateway.as_str()))
+}
+
+/// 构造静态路由自动激活时的气泡文案
+fn format_auto_activated_body(details: &[(String, String, String)], lang: Language) -> String {
+    if details.len() == 1 {
+        let (name, cidr, gw) = &details[0];
+        match lang {
+            Language::Zh => format!(
+                "检测到关联网关已上线，已自动激活静态路由：[{}] ({} -> {})",
+                name, cidr, gw
+            ),
+            Language::En => format!(
+                "Associated gateway is online; auto-activated static route: [{}] ({} -> {})",
+                name, cidr, gw
+            ),
+        }
+    } else {
+        let items: Vec<String> = details
+            .iter()
+            .map(|(name, cidr, gw)| format!("[{}] ({} -> {})", name, cidr, gw))
+            .collect();
+        match lang {
+            Language::Zh => format!(
+                "检测到关联网关已上线，已自动激活 {} 条静态路由：\n{}",
+                details.len(),
+                items.join("\n")
+            ),
+            Language::En => format!(
+                "Associated gateway is online; auto-activated {} static routes:\n{}",
+                details.len(),
+                items.join("\n")
+            ),
+        }
+    }
+}
+
 /// 刷新本机网关与网卡列表，并将动态变化同步到所有绑定网卡的路由与默认出口
+///
+/// 当检测到网络接口变化时：
+/// - 自动在右下角弹出网络接口变化气泡（`notify_on_change == true`）
+/// - 若变化/新上线的接口对应静态路由表中的未启用路由，自动激活该路由并弹出激活气泡
+/// - 可选传入已扫描好的 `pre_discovered`，避免事件触发后重复调用 `GetAdaptersAddresses`
 pub fn refresh_gateways_and_sync(
     state: &Arc<RwLock<SharedState>>,
     force_apply_default_metric: bool,
+    notify_on_change: bool,
+    pre_discovered: Option<(Vec<GatewayOption>, Option<String>)>,
 ) -> GatewayRefreshSummary {
-    let gateways = discover_gateways();
+    let (gateways, mut active_default) = match pre_discovered {
+        Some(pair) => pair,
+        None => {
+            let gws = discover_gateways();
+            let def = detect_active_default_ipv4_adapter(&gws);
+            (gws, def)
+        }
+    };
     let interfaces = list_network_interfaces(&gateways);
-    let mut active_default = detect_active_default_ipv4_adapter(&gateways);
 
     let mut routes_to_rebuild: Vec<(String, String, String, RouteItem, Option<u32>)> = Vec::new();
+    let mut routes_to_activate: Vec<(RouteItem, Option<u32>)> = Vec::new();
     let mut updated_route_names: Vec<String> = Vec::new();
+    let mut auto_activated_route_names: Vec<String> = Vec::new();
+    let mut auto_activated_details: Vec<(String, String, String)> = Vec::new();
     let preferred_default_guid: Option<String>;
     let mut should_apply_metric = false;
+    let network_diff;
+    let lang;
 
     {
         let mut guard = state.write();
-        let lang = guard.lang;
+        lang = guard.lang;
         let now = Instant::now();
         let mut config_changed = false;
+
+        network_diff = diff_gateways(&guard.gateways, &gateways);
+        let changed_ipv4_gws = network_diff.active_changed_ipv4_gateways();
 
         guard.gateways = gateways.clone();
         guard.interfaces = interfaces;
@@ -194,6 +329,32 @@ pub fn refresh_gateways_and_sync(
                     route.adapter_name = Some(matched.adapter_short_label(lang));
                     config_changed = true;
                 }
+            }
+
+            // 未启用的路由：若本次新上线或网关变更的接口正是该路由关联的网关，则自动激活
+            if !route.enabled
+                && let Some(matched_gw) = match_changed_gateway_for_route(route, &changed_ipv4_gws)
+                && let Some(ref latest_v4) = matched_gw.ipv4_gateway
+            {
+                let short_label = matched_gw.adapter_short_label(lang);
+                route.adapter_guid = Some(matched_gw.adapter_guid.clone());
+                route.adapter_name = Some(short_label);
+                route.gateway = latest_v4.clone();
+                route.enabled = true;
+                route.status = RouteStatus::Verifying;
+                route.retry_attempts = 1;
+                route.next_retry_at = Some(now + ROUTE_RETRY_INTERVAL);
+                route.suppress_rebuild_notice = true;
+                config_changed = true;
+
+                auto_activated_route_names.push(route.name.clone());
+                auto_activated_details.push((
+                    route.name.clone(),
+                    format_cidr(&route.target, &route.mask),
+                    route.gateway.clone(),
+                ));
+                routes_to_activate.push((route.clone(), Some(matched_gw.ipv4_if_index)));
+                continue;
             }
 
             if let Some(ref guid) = route.adapter_guid {
@@ -215,6 +376,7 @@ pub fn refresh_gateways_and_sync(
                                 route.status = RouteStatus::Verifying;
                                 route.retry_attempts = 1;
                                 route.next_retry_at = Some(now + ROUTE_RETRY_INTERVAL);
+                                route.suppress_rebuild_notice = true;
                                 routes_to_rebuild.push((
                                     route.target.clone(),
                                     route.mask.clone(),
@@ -254,11 +416,28 @@ pub fn refresh_gateways_and_sync(
         }
     }
 
-    // 在锁外执行动态网关变更导致的路由删除与重建
-    for (target, mask, old_gw, new_route, if_idx) in routes_to_rebuild {
+    // 在锁外执行自动激活的静态路由下发（若刚连上网卡瞬态未就绪，短退避补发一次）
+    if !routes_to_activate.is_empty() {
         thread::spawn(move || {
-            let _ = delete_route(&target, &mask, Some(&old_gw));
-            let _ = add_route(&new_route, if_idx);
+            for (new_route, if_idx) in routes_to_activate {
+                if add_route(&new_route, if_idx).is_err() {
+                    thread::sleep(Duration::from_millis(500));
+                    let _ = add_route(&new_route, if_idx);
+                }
+            }
+        });
+    }
+
+    // 在锁外执行动态网关变更导致的路由删除与重建（串行顺序执行，避免多条路由并发起大量线程）
+    if !routes_to_rebuild.is_empty() {
+        thread::spawn(move || {
+            for (target, mask, old_gw, new_route, if_idx) in routes_to_rebuild {
+                let _ = delete_route(&target, &mask, Some(&old_gw));
+                if add_route(&new_route, if_idx).is_err() {
+                    thread::sleep(Duration::from_millis(500));
+                    let _ = add_route(&new_route, if_idx);
+                }
+            }
         });
     }
 
@@ -276,9 +455,45 @@ pub fn refresh_gateways_and_sync(
         }
     }
 
+    // 在锁外弹出右下角系统气泡通知
+    if notify_on_change {
+        if !network_diff.is_empty() {
+            let title = lang.t(
+                "🌐 Simpleroute 网络接口变化",
+                "🌐 Simpleroute Network Changed",
+            );
+            let body = network_diff.format_notification_body(lang);
+            show_notification(title, &body, 5000);
+        }
+
+        if !auto_activated_details.is_empty() {
+            let title = lang.t(
+                "✅ Simpleroute 静态路由已自动激活",
+                "✅ Simpleroute Route Auto-Activated",
+            );
+            let body = format_auto_activated_body(&auto_activated_details, lang);
+            show_notification(title, &body, 5000);
+        }
+
+        if !updated_route_names.is_empty() {
+            let names = updated_route_names.join("、");
+            let title = lang.t(
+                "🔄 Simpleroute 网关已动态更新",
+                "🔄 Simpleroute Gateway Updated",
+            );
+            let body = if lang == Language::Zh {
+                format!("检测到网卡网关变更，已自动同步路由：[{}]", names)
+            } else {
+                format!("Gateway change detected; synced routes: [{}]", names)
+            };
+            show_notification(title, &body, 4000);
+        }
+    }
+
     GatewayRefreshSummary {
         gateway_count: gateways.len(),
         updated_route_names,
+        auto_activated_route_names,
         default_metric_error,
     }
 }
@@ -318,7 +533,7 @@ fn handle_ipc_command(state: &Arc<RwLock<SharedState>>, cmd: IpcCommand) -> IpcR
         IpcCommand::RefreshGateways {
             force_apply_default_metric,
         } => {
-            let summary = refresh_gateways_and_sync(state, force_apply_default_metric);
+            let summary = refresh_gateways_and_sync(state, force_apply_default_metric, true, None);
             IpcResponse::ok_refresh(build_snapshot(state), summary)
         }
 
@@ -497,7 +712,7 @@ fn launch_or_focus_ui(
     // 每次打开主界面时后台自动刷新本机网关并同步动态 IP 变更
     let state_refresh = state.clone();
     thread::spawn(move || {
-        let _ = refresh_gateways_and_sync(&state_refresh, false);
+        let _ = refresh_gateways_and_sync(&state_refresh, false, true, None);
     });
 
     let mut guard = ui_child.lock();
@@ -574,6 +789,16 @@ fn build_tooltip_text(lang: Language, today_traffic: f64, yesterday_traffic: f64
 fn run_daemon_process() -> eframe::Result {
     let lang = Language::detect();
 
+    // 单实例互斥保护：若已有守护进程运行，尝试唤起其窗口后安静退出
+    #[cfg(target_os = "windows")]
+    let _single_instance = match SingleInstanceGuard::acquire() {
+        Some(guard) => guard,
+        None => {
+            let _ = focus_existing_ui_window(main_window_title(lang));
+            return Ok(());
+        }
+    };
+
     // 启动时先行扫描本机网卡与最新网关
     let initial_gateways = discover_gateways();
     let initial_interfaces = list_network_interfaces(&initial_gateways);
@@ -615,6 +840,7 @@ fn run_daemon_process() -> eframe::Result {
                 status: RouteStatus::Active,
                 retry_attempts: 0,
                 next_retry_at: None,
+                suppress_rebuild_notice: false,
             };
             config.routes.push(new_item);
             config_changed = true;
@@ -815,7 +1041,7 @@ fn run_daemon_process() -> eframe::Result {
                     }
                     let state_refresh = state_menu.clone();
                     thread::spawn(move || {
-                        let _ = refresh_gateways_and_sync(&state_refresh, true);
+                        let _ = refresh_gateways_and_sync(&state_refresh, true, true, None);
                     });
                 }
             }
@@ -840,90 +1066,51 @@ fn run_daemon_process() -> eframe::Result {
     {
         let state_for_monitor = shared_state.clone();
         thread::spawn(move || {
-            let (init_selected, init_luids) = {
+            let (init_selected, init_luids, init_today_mb) = {
                 let state = state_for_monitor.read();
                 let luids: Vec<u64> = state.gateways.iter().map(|g| g.luid).collect();
-                (state.config.selected_interface_name.clone(), luids)
+                (
+                    state.config.selected_interface_name.clone(),
+                    luids,
+                    state.config.today_traffic_mb,
+                )
             };
             let mut calculator = SpeedCalculator::new(init_selected, &init_luids);
             let mut last_alarm_time: Option<Instant> = None;
 
+            // 注册 Windows 内核网络接口/地址/路由变化监听，实现事件驱动 + 防抖同步
+            let network_watcher = NetworkChangeWatcher::start();
+            let fallback_poll_interval = if network_watcher.has_network_watcher() {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_secs(3)
+            };
+            let mut last_gateway_scan = Instant::now();
+            let mut pending_network_sync_at: Option<Instant> = None;
+
             let lang = state_for_monitor.read().lang;
             let mut is_first_check = true;
-            let mut save_counter = 0;
-            let mut gateway_poll_counter = 0;
+            let mut tick_count: u64 = 0;
+            let mut last_saved_at = Instant::now();
+            let mut last_saved_today_mb = init_today_mb;
 
             loop {
-                let (alarm_enabled, alarm_limit, selected_name, gateway_luids) = {
-                    let state = state_for_monitor.read();
-                    let luids: Vec<u64> = state.gateways.iter().map(|g| g.luid).collect();
-                    (
-                        state.config.enable_alarm,
-                        state.config.alarm_limit_mb,
-                        state.config.selected_interface_name.clone(),
-                        luids,
-                    )
-                };
-
-                let (rx_speed, tx_speed) = calculator.update(selected_name, &gateway_luids);
+                let now = Instant::now();
                 let mut config_save_needed = false;
 
-                {
-                    let mut state = state_for_monitor.write();
-                    state.current_rx_speed = rx_speed;
-                    state.current_tx_speed = tx_speed;
-
-                    let current_date = chrono::Local::now().format("%Y-%m-%d").to_string();
-                    if state.config.last_traffic_date.is_empty() {
-                        state.config.last_traffic_date = current_date;
-                        config_save_needed = true;
-                    } else if state.config.last_traffic_date != current_date {
-                        state.config.yesterday_traffic_mb = state.config.today_traffic_mb;
-                        state.config.today_traffic_mb = 0.0;
-                        state.config.last_traffic_date = current_date;
-                        config_save_needed = true;
-                    }
-
-                    let current_second_traffic_mb = rx_speed + tx_speed;
-                    state.config.today_traffic_mb += current_second_traffic_mb;
+                // 1. 消费内核网络变化事件并执行 500ms 防抖合并（将 WiFi 连接瞬间的多次事件合并为一次）
+                let net_dirty = network_watcher.take_network_dirty();
+                let route_dirty = network_watcher.take_route_dirty();
+                if net_dirty || route_dirty {
+                    pending_network_sync_at = Some(now + Duration::from_millis(500));
                 }
 
-                // 流量超限报警校验 (1 MB/s = 8 Mbps)
-                let rx_speed_mbps = rx_speed * 8.0;
-                if alarm_enabled && alarm_limit > 0.0 && rx_speed_mbps > alarm_limit {
-                    let now = Instant::now();
-                    let should_alarm = match last_alarm_time {
-                        None => true,
-                        Some(last) => now.duration_since(last) > Duration::from_secs(30),
-                    };
+                let should_check_gateways = pending_network_sync_at.is_some_and(|t| now >= t)
+                    || now.duration_since(last_gateway_scan) >= fallback_poll_interval;
 
-                    if should_alarm {
-                        last_alarm_time = Some(now);
-                        let summary =
-                            lang.t("⚠️ Simpleroute 流量报警", "⚠️ Simpleroute Traffic Alarm");
-                        let body = if lang == Language::Zh {
-                            format!(
-                                "当前网卡下载速率 {:.2} Mbps 已超出您的限值设定 ({:.2} Mbps)！",
-                                rx_speed_mbps, alarm_limit
-                            )
-                        } else {
-                            format!(
-                                "Current download rate {:.2} Mbps has exceeded your limit setting ({:.2} Mbps)!",
-                                rx_speed_mbps, alarm_limit
-                            )
-                        };
-                        let _ = notify_rust::Notification::new()
-                            .summary(summary)
-                            .body(&body)
-                            .timeout(5000)
-                            .show();
-                    }
-                }
-
-                // 每 5 秒巡检网关变化
-                gateway_poll_counter += 1;
-                if gateway_poll_counter >= 5 {
-                    gateway_poll_counter = 0;
+                if should_check_gateways {
+                    pending_network_sync_at = None;
+                    last_gateway_scan = now;
                     let latest_gateways = discover_gateways();
                     let latest_default = detect_active_default_ipv4_adapter(&latest_gateways);
                     let need_sync = {
@@ -943,178 +1130,251 @@ fn run_daemon_process() -> eframe::Result {
                     };
 
                     if need_sync {
-                        let summary = refresh_gateways_and_sync(&state_for_monitor, true);
-                        if !summary.updated_route_names.is_empty() {
-                            let names = summary.updated_route_names.join("、");
-                            let title = lang.t(
-                                "🔄 Simpleroute 网关已动态更新",
-                                "🔄 Simpleroute Gateway Updated",
-                            );
-                            let body = if lang == Language::Zh {
-                                format!("检测到网卡网关变更，已自动同步路由：[{}]", names)
-                            } else {
-                                format!("Gateway change detected; synced routes: [{}]", names)
-                            };
-                            let _ = notify_rust::Notification::new()
-                                .summary(title)
-                                .body(&body)
-                                .timeout(4000)
-                                .show();
-                        }
+                        // 直接复用已扫描结果，避免重复调用 GetAdaptersAddresses
+                        let _ = refresh_gateways_and_sync(
+                            &state_for_monitor,
+                            true,
+                            true,
+                            Some((latest_gateways, latest_default)),
+                        );
                     }
                 }
 
-                // 路由运行状态自检与掉线自动恢复
-                {
-                    let now = Instant::now();
-                    let mut state = state_for_monitor.write();
-                    let mut changed = false;
-                    let mut give_up_notices: Vec<String> = Vec::new();
-                    let cached_gateways = state.gateways.clone();
+                // 2. 每 1 秒（每 2 个 500ms tick）执行一次流量采样、超限报警与批量路由自检
+                let is_second_tick = tick_count.is_multiple_of(2);
+                tick_count = tick_count.wrapping_add(1);
 
-                    for route in state.config.routes.iter_mut() {
-                        if !route.enabled {
-                            if route.status != RouteStatus::Inactive
-                                && !matches!(route.status, RouteStatus::Failed(_))
-                            {
-                                route.status = RouteStatus::Inactive;
-                                changed = true;
-                            }
-                            route.reset_retry_state();
-                            continue;
+                if is_second_tick {
+                    let (alarm_enabled, alarm_limit, selected_name, gateway_luids) = {
+                        let state = state_for_monitor.read();
+                        let luids: Vec<u64> = state.gateways.iter().map(|g| g.luid).collect();
+                        (
+                            state.config.enable_alarm,
+                            state.config.alarm_limit_mb,
+                            state.config.selected_interface_name.clone(),
+                            luids,
+                        )
+                    };
+
+                    let (rx_speed, tx_speed) = calculator.update(selected_name, &gateway_luids);
+
+                    {
+                        let mut state = state_for_monitor.write();
+                        state.current_rx_speed = rx_speed;
+                        state.current_tx_speed = tx_speed;
+
+                        let current_date = chrono::Local::now().format("%Y-%m-%d").to_string();
+                        if state.config.last_traffic_date.is_empty() {
+                            state.config.last_traffic_date = current_date;
+                            config_save_needed = true;
+                        } else if state.config.last_traffic_date != current_date {
+                            state.config.yesterday_traffic_mb = state.config.today_traffic_mb;
+                            state.config.today_traffic_mb = 0.0;
+                            state.config.last_traffic_date = current_date;
+                            config_save_needed = true;
                         }
 
-                        match route.status {
-                            RouteStatus::Active => {
-                                if !check_route_active(&route.target, &route.mask, &route.gateway) {
-                                    route.status = RouteStatus::Verifying;
-                                    route.retry_attempts = 1;
-                                    route.next_retry_at = Some(now + ROUTE_RETRY_INTERVAL);
-                                    changed = true;
-                                    let r_clone = route.clone();
-                                    let if_idx = resolve_route_if_index(route, &cached_gateways);
-                                    thread::spawn(move || {
-                                        let _ = add_route(&r_clone, if_idx);
-                                    });
-                                }
-                            }
-                            RouteStatus::Verifying | RouteStatus::Inactive => {
-                                if check_route_active(&route.target, &route.mask, &route.gateway) {
-                                    let prev_status = route.status.clone();
-                                    route.status = RouteStatus::Active;
-                                    route.reset_retry_state();
-                                    changed = true;
+                        let current_second_traffic_mb = rx_speed + tx_speed;
+                        state.config.today_traffic_mb += current_second_traffic_mb;
+                    }
 
-                                    if !is_first_check && prev_status != RouteStatus::Inactive {
-                                        let r_name = route.name.clone();
-                                        let summary = lang.t(
-                                            "🔄 Simpleroute 路由已重建",
-                                            "🔄 Simpleroute Route Rebuilt",
-                                        );
-                                        let body = if lang == Language::Zh {
-                                            format!(
-                                                "静态路由 [{}] 意外丢失后已自动重建并生效！",
-                                                r_name
-                                            )
-                                        } else {
-                                            format!(
-                                                "Static route [{}] was lost and has been rebuilt automatically!",
-                                                r_name
-                                            )
-                                        };
-                                        let _ = notify_rust::Notification::new()
-                                            .summary(summary)
-                                            .body(&body)
-                                            .timeout(4000)
-                                            .show();
-                                    }
-                                } else if route.retry_attempts == 0 {
-                                    route.status = RouteStatus::Verifying;
-                                    route.retry_attempts = 1;
-                                    route.next_retry_at = Some(now + ROUTE_RETRY_INTERVAL);
+                    // 流量超限报警校验 (1 MB/s = 8 Mbps)
+                    let rx_speed_mbps = rx_speed * 8.0;
+                    if alarm_enabled && alarm_limit > 0.0 && rx_speed_mbps > alarm_limit {
+                        let should_alarm = match last_alarm_time {
+                            None => true,
+                            Some(last) => now.duration_since(last) > Duration::from_secs(30),
+                        };
+
+                        if should_alarm {
+                            last_alarm_time = Some(now);
+                            let summary =
+                                lang.t("⚠️ Simpleroute 流量报警", "⚠️ Simpleroute Traffic Alarm");
+                            let body = if lang == Language::Zh {
+                                format!(
+                                    "当前网卡下载速率 {:.2} Mbps 已超出您的限值设定 ({:.2} Mbps)！",
+                                    rx_speed_mbps, alarm_limit
+                                )
+                            } else {
+                                format!(
+                                    "Current download rate {:.2} Mbps has exceeded your limit setting ({:.2} Mbps)!",
+                                    rx_speed_mbps, alarm_limit
+                                )
+                            };
+                            show_notification(summary, &body, 5000);
+                        }
+                    }
+
+                    // 路由运行状态自检与掉线自动恢复（单次抓取内核路由表快照供所有启用路由复用）
+                    let has_enabled_routes = {
+                        let state = state_for_monitor.read();
+                        state.config.routes.iter().any(|r| r.enabled)
+                    };
+                    let route_table_snapshot = if has_enabled_routes {
+                        Some(RouteTableSnapshot::capture())
+                    } else {
+                        None
+                    };
+
+                    {
+                        let mut state = state_for_monitor.write();
+                        let mut changed = false;
+                        let mut give_up_notices: Vec<String> = Vec::new();
+                        let mut routes_to_reapply: Vec<(RouteItem, Option<u32>)> = Vec::new();
+                        let cached_gateways = state.gateways.clone();
+
+                        for route in state.config.routes.iter_mut() {
+                            if !route.enabled {
+                                if route.status != RouteStatus::Inactive
+                                    && !matches!(route.status, RouteStatus::Failed(_))
+                                {
+                                    route.status = RouteStatus::Inactive;
                                     changed = true;
-                                    let r_clone = route.clone();
-                                    let if_idx = resolve_route_if_index(route, &cached_gateways);
-                                    thread::spawn(move || {
-                                        let _ = add_route(&r_clone, if_idx);
-                                    });
-                                } else if route.next_retry_at.is_none_or(|t| now >= t) {
-                                    if route.retry_attempts >= ROUTE_MAX_ATTEMPTS {
-                                        route.status = RouteStatus::Failed(
-                                            if lang == Language::Zh {
+                                }
+                                route.reset_retry_state();
+                                continue;
+                            }
+
+                            let is_active_in_os =
+                                route_table_snapshot.as_ref().is_some_and(|snap| {
+                                    snap.contains(&route.target, &route.mask, &route.gateway)
+                                });
+
+                            match route.status {
+                                RouteStatus::Active => {
+                                    if !is_active_in_os {
+                                        route.status = RouteStatus::Verifying;
+                                        route.retry_attempts = 1;
+                                        route.next_retry_at = Some(now + ROUTE_RETRY_INTERVAL);
+                                        route.suppress_rebuild_notice = false;
+                                        changed = true;
+                                        let if_idx =
+                                            resolve_route_if_index(route, &cached_gateways);
+                                        routes_to_reapply.push((route.clone(), if_idx));
+                                    }
+                                }
+                                RouteStatus::Verifying | RouteStatus::Inactive => {
+                                    if is_active_in_os {
+                                        let prev_status = route.status.clone();
+                                        let suppress_notice = route.suppress_rebuild_notice;
+                                        route.status = RouteStatus::Active;
+                                        route.reset_retry_state();
+                                        changed = true;
+
+                                        if !is_first_check
+                                            && prev_status != RouteStatus::Inactive
+                                            && !suppress_notice
+                                        {
+                                            let r_name = route.name.clone();
+                                            let summary = lang.t(
+                                                "🔄 Simpleroute 路由已重建",
+                                                "🔄 Simpleroute Route Rebuilt",
+                                            );
+                                            let body = if lang == Language::Zh {
                                                 format!(
-                                                    "已自动重试 {} 次仍无法恢复，已停止自动重试并关闭开关",
-                                                    ROUTE_MAX_ATTEMPTS
+                                                    "静态路由 [{}] 意外丢失后已自动重建并生效！",
+                                                    r_name
                                                 )
                                             } else {
                                                 format!(
-                                                    "Still down after {} automatic retries; automatic recovery stopped and the switch was turned off",
-                                                    ROUTE_MAX_ATTEMPTS
+                                                    "Static route [{}] was lost and has been rebuilt automatically!",
+                                                    r_name
                                                 )
-                                            },
-                                        );
-                                        route.next_retry_at = None;
-                                        route.enabled = false;
-                                        changed = true;
-                                        give_up_notices.push(route.name.clone());
-                                    } else {
-                                        route.retry_attempts += 1;
+                                            };
+                                            show_notification(summary, &body, 4000);
+                                        }
+                                    } else if route.retry_attempts == 0 {
+                                        route.status = RouteStatus::Verifying;
+                                        route.retry_attempts = 1;
                                         route.next_retry_at = Some(now + ROUTE_RETRY_INTERVAL);
                                         changed = true;
-                                        let r_clone = route.clone();
                                         let if_idx =
                                             resolve_route_if_index(route, &cached_gateways);
-                                        thread::spawn(move || {
-                                            let _ = add_route(&r_clone, if_idx);
-                                        });
+                                        routes_to_reapply.push((route.clone(), if_idx));
+                                    } else if route.next_retry_at.is_none_or(|t| now >= t) {
+                                        if route.retry_attempts >= ROUTE_MAX_ATTEMPTS {
+                                            route.status = RouteStatus::Failed(
+                                                if lang == Language::Zh {
+                                                    format!(
+                                                        "已自动重试 {} 次仍无法恢复，已停止自动重试并关闭开关",
+                                                        ROUTE_MAX_ATTEMPTS
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "Still down after {} automatic retries; automatic recovery stopped and the switch was turned off",
+                                                        ROUTE_MAX_ATTEMPTS
+                                                    )
+                                                },
+                                            );
+                                            route.next_retry_at = None;
+                                            route.enabled = false;
+                                            changed = true;
+                                            give_up_notices.push(route.name.clone());
+                                        } else {
+                                            route.retry_attempts += 1;
+                                            route.next_retry_at = Some(now + ROUTE_RETRY_INTERVAL);
+                                            changed = true;
+                                            let if_idx =
+                                                resolve_route_if_index(route, &cached_gateways);
+                                            routes_to_reapply.push((route.clone(), if_idx));
+                                        }
                                     }
                                 }
+                                RouteStatus::Failed(_) => {}
                             }
-                            RouteStatus::Failed(_) => {}
+                        }
+
+                        if changed {
+                            config_save_needed = true;
+                        }
+
+                        if !routes_to_reapply.is_empty() {
+                            thread::spawn(move || {
+                                for (r, if_idx) in routes_to_reapply {
+                                    let _ = add_route(&r, if_idx);
+                                }
+                            });
+                        }
+
+                        if !give_up_notices.is_empty() {
+                            let summary = lang.t(
+                                "⚠️ Simpleroute 路由恢复失败",
+                                "⚠️ Simpleroute Route Recovery Failed",
+                            );
+                            for r_name in give_up_notices {
+                                let body = if lang == Language::Zh {
+                                    format!(
+                                        "静态路由 [{}] 掉线后自动重试 {} 次均未恢复，已停止自动重试并关闭开关；可在面板中手动重新开启。",
+                                        r_name, ROUTE_MAX_ATTEMPTS
+                                    )
+                                } else {
+                                    format!(
+                                        "Static route [{}] is still down after {} automatic retries; automatic recovery stopped and the switch was turned off. Re-enable it in the panel to try again.",
+                                        r_name, ROUTE_MAX_ATTEMPTS
+                                    )
+                                };
+                                show_notification(summary, &body, 6000);
+                            }
                         }
                     }
 
-                    if changed {
-                        config_save_needed = true;
-                    }
+                    is_first_check = false;
 
-                    if !give_up_notices.is_empty() {
-                        let summary = lang.t(
-                            "⚠️ Simpleroute 路由恢复失败",
-                            "⚠️ Simpleroute Route Recovery Failed",
-                        );
-                        for r_name in give_up_notices {
-                            let body = if lang == Language::Zh {
-                                format!(
-                                    "静态路由 [{}] 掉线后自动重试 {} 次均未恢复，已停止自动重试并关闭开关；可在面板中手动重新开启。",
-                                    r_name, ROUTE_MAX_ATTEMPTS
-                                )
-                            } else {
-                                format!(
-                                    "Static route [{}] is still down after {} automatic retries; automatic recovery stopped and the switch was turned off. Re-enable it in the panel to try again.",
-                                    r_name, ROUTE_MAX_ATTEMPTS
-                                )
-                            };
-                            let _ = notify_rust::Notification::new()
-                                .summary(summary)
-                                .body(&body)
-                                .timeout(6000)
-                                .show();
-                        }
+                    // 配置变更立即落盘；纯流量统计每 60 秒且变化 >= 0.1 MB 才落盘，降低空闲磁盘写入
+                    let current_today_mb = state_for_monitor.read().config.today_traffic_mb;
+                    let traffic_flush_due = now.duration_since(last_saved_at)
+                        >= Duration::from_secs(60)
+                        && (current_today_mb - last_saved_today_mb).abs() >= 0.1;
+
+                    if config_save_needed || traffic_flush_due {
+                        last_saved_at = now;
+                        last_saved_today_mb = current_today_mb;
+                        let state = state_for_monitor.read();
+                        let _ = save_config(&state.config);
                     }
                 }
 
-                is_first_check = false;
-
-                // 每 10 秒防抖存盘
-                save_counter += 1;
-                if save_counter >= 10 || config_save_needed {
-                    save_counter = 0;
-                    let state = state_for_monitor.read();
-                    let _ = save_config(&state.config);
-                }
-
-                thread::sleep(Duration::from_secs(1));
+                thread::sleep(Duration::from_millis(500));
             }
         });
     }
@@ -1264,4 +1524,83 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     run_daemon_process()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_gateway(guid: &str, name: &str, v4: Option<&str>) -> GatewayOption {
+        GatewayOption {
+            adapter_guid: guid.to_string(),
+            friendly_name: name.to_string(),
+            if_type: 71,
+            ipv4_if_index: 12,
+            ipv6_if_index: 12,
+            luid: 123,
+            ipv4_gateway: v4.map(str::to_string),
+            ipv6_gateway: None,
+        }
+    }
+
+    fn sample_route(guid: Option<&str>, gw: &str) -> RouteItem {
+        RouteItem {
+            id: "r1".to_string(),
+            name: "路由-104.194.72.178".to_string(),
+            target: "104.194.72.178".to_string(),
+            mask: "255.255.255.255".to_string(),
+            gateway: gw.to_string(),
+            adapter_guid: guid.map(str::to_string),
+            adapter_name: Some("无线局域网适配器 WLAN".to_string()),
+            enabled: false,
+            status: RouteStatus::Inactive,
+            retry_attempts: 0,
+            next_retry_at: None,
+            suppress_rebuild_notice: false,
+        }
+    }
+
+    #[test]
+    fn test_match_changed_gateway_for_route_by_guid_and_ip() {
+        let wlan = sample_gateway("{GUID-WLAN}", "WLAN", Some("10.172.229.43"));
+        let eth = sample_gateway("{GUID-ETH}", "以太网", Some("192.168.100.1"));
+
+        // 按绑定 GUID 精确匹配新上线网卡
+        let route_by_guid = sample_route(Some("{GUID-WLAN}"), "10.172.229.43");
+        assert_eq!(
+            match_changed_gateway_for_route(&route_by_guid, &[&wlan]),
+            Some(&wlan)
+        );
+        // 仅无关网卡变化时不误匹配
+        assert_eq!(
+            match_changed_gateway_for_route(&route_by_guid, &[&eth]),
+            None
+        );
+
+        // 老配置未绑定 GUID 时，按网关 IP 匹配
+        let legacy_route = sample_route(None, "10.172.229.43");
+        assert_eq!(
+            match_changed_gateway_for_route(&legacy_route, &[&wlan]),
+            Some(&wlan)
+        );
+        assert_eq!(
+            match_changed_gateway_for_route(&legacy_route, &[&eth]),
+            None
+        );
+    }
+
+    #[test]
+    fn test_format_auto_activated_body() {
+        let single = vec![(
+            "路由-104.194.72.178".to_string(),
+            "104.194.72.178/32".to_string(),
+            "10.172.229.43".to_string(),
+        )];
+        let zh = format_auto_activated_body(&single, Language::Zh);
+        assert!(zh.contains("路由-104.194.72.178"));
+        assert!(zh.contains("104.194.72.178/32 -> 10.172.229.43"));
+
+        let en = format_auto_activated_body(&single, Language::En);
+        assert!(en.contains("auto-activated static route"));
+    }
 }

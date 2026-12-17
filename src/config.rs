@@ -44,6 +44,9 @@ pub struct RouteItem {
     /// 下一次允许自动下发的时刻（不持久化，重启后重置）
     #[serde(skip)]
     pub next_retry_at: Option<Instant>,
+    /// 抑制本次验证通过后的“意外丢失已重建”气泡（用于自动激活等主动触发场景）
+    #[serde(skip)]
+    pub suppress_rebuild_notice: bool,
 }
 
 impl RouteItem {
@@ -51,6 +54,7 @@ impl RouteItem {
     pub fn reset_retry_state(&mut self) {
         self.retry_attempts = 0;
         self.next_retry_at = None;
+        self.suppress_rebuild_notice = false;
     }
 }
 
@@ -113,11 +117,21 @@ pub fn load_config() -> AppConfig {
 
 pub fn save_config(config: &AppConfig) -> Result<(), String> {
     let path = get_config_path();
-    match serde_json::to_string_pretty(config) {
-        Ok(json_str) => match fs::write(&path, json_str) {
-            Ok(_) => Ok(()),
-            Err(e) => Err(format!("写入配置文件失败: {}", e)),
-        },
-        Err(e) => Err(format!("序列化配置失败: {}", e)),
+    let json_str =
+        serde_json::to_string_pretty(config).map_err(|e| format!("序列化配置失败: {}", e))?;
+
+    // 先写入同目录临时文件，再原子替换，防止异常断电/强制退出导致配置文件截断损坏
+    let tmp_path = path.with_extension("json.tmp");
+    fs::write(&tmp_path, json_str.as_bytes())
+        .map_err(|e| format!("写入临时配置文件失败: {}", e))?;
+
+    if fs::rename(&tmp_path, &path).is_err() {
+        // Windows 上目标文件已存在时 std::fs::rename 可能失败，先删除旧文件或回退直接覆盖
+        if let Err(e) = fs::remove_file(&path).and_then(|_| fs::rename(&tmp_path, &path)) {
+            let _ = fs::remove_file(&tmp_path);
+            fs::write(&path, json_str.as_bytes())
+                .map_err(|w| format!("写入配置文件失败: {} / {}", e, w))?;
+        }
     }
+    Ok(())
 }

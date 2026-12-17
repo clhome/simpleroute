@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::ptr;
 use std::time::Instant;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
+    FreeMibTable, GetIfEntry2, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
 };
 
 use crate::gateway::GatewayOption;
@@ -12,6 +12,7 @@ const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 
 #[derive(Debug, Clone, Copy)]
 pub struct TrafficStats {
+    pub luid: u64,     // 实际采样网卡的 LUID（用于识别自动切换网卡并重置基准）
     pub total_rx: u64, // 累积接收字节
     pub total_tx: u64, // 累积发送字节
 }
@@ -86,6 +87,24 @@ pub fn list_network_interfaces(gateways: &[GatewayOption]) -> Vec<InterfaceInfo>
     list
 }
 
+/// 按 LUID 快速读取单张活跃网卡的累计收发字节（零全表分配、零遍历）
+fn get_interface_traffic_by_luid(luid: u64) -> Option<TrafficStats> {
+    if luid == 0 {
+        return None;
+    }
+    let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+    row.InterfaceLuid.Value = luid;
+    let ret = unsafe { GetIfEntry2(&mut row) };
+    if ret != 0 || row.OperStatus != 1 {
+        return None;
+    }
+    Some(TrafficStats {
+        luid,
+        total_rx: row.InOctets,
+        total_tx: row.OutOctets,
+    })
+}
+
 /// 获取指定网卡（或根据默认规则选取）的流量数据
 /// 默认选择规则：
 /// 1. 若用户显式选择某网卡，匹配对应友好描述名称；
@@ -98,10 +117,11 @@ pub fn get_interface_traffic(
 ) -> Result<TrafficStats, String> {
     let mut p_table: *mut MIB_IF_TABLE2 = ptr::null_mut();
     let ret = unsafe { GetIfTable2(&mut p_table) };
-    if ret != 0 {
+    if ret != 0 || p_table.is_null() {
         return Err(format!("GetIfTable2 失败，Windows 错误码: {}", ret));
     }
 
+    let mut matched_luid = 0u64;
     let mut total_rx = 0u64;
     let mut total_tx = 0u64;
     let mut found = false;
@@ -127,6 +147,7 @@ pub fn get_interface_traffic(
                 let friendly_name = String::from_utf16_lossy(&row.Description[..desc_len]);
 
                 if friendly_name == target_name {
+                    matched_luid = row.InterfaceLuid.Value;
                     total_rx = row.InOctets;
                     total_tx = row.OutOctets;
                     found = true;
@@ -143,6 +164,7 @@ pub fn get_interface_traffic(
                     && row.OperStatus == 1
                     && gateway_luids.contains(&row.InterfaceLuid.Value)
                 {
+                    matched_luid = row.InterfaceLuid.Value;
                     total_rx = row.InOctets;
                     total_tx = row.OutOctets;
                     found = true;
@@ -156,6 +178,7 @@ pub fn get_interface_traffic(
             for i in 0..num_entries {
                 let row = &*first_row_ptr.add(i as usize);
                 if row.OperStatus == 1 && gateway_luids.contains(&row.InterfaceLuid.Value) {
+                    matched_luid = row.InterfaceLuid.Value;
                     total_rx = row.InOctets;
                     total_tx = row.OutOctets;
                     found = true;
@@ -169,6 +192,7 @@ pub fn get_interface_traffic(
             for i in 0..num_entries {
                 let row = &*first_row_ptr.add(i as usize);
                 if row.Type == 71 && row.OperStatus == 1 {
+                    matched_luid = row.InterfaceLuid.Value;
                     total_rx = row.InOctets;
                     total_tx = row.OutOctets;
                     found = true;
@@ -181,6 +205,7 @@ pub fn get_interface_traffic(
             for i in 0..num_entries {
                 let row = &*first_row_ptr.add(i as usize);
                 if row.Type != IF_TYPE_SOFTWARE_LOOPBACK && row.OperStatus == 1 {
+                    matched_luid = row.InterfaceLuid.Value;
                     total_rx = row.InOctets;
                     total_tx = row.OutOctets;
                     found = true;
@@ -193,35 +218,45 @@ pub fn get_interface_traffic(
     }
 
     if found {
-        Ok(TrafficStats { total_rx, total_tx })
+        Ok(TrafficStats {
+            luid: matched_luid,
+            total_rx,
+            total_tx,
+        })
     } else {
         Err("系统上未找到任何可用的网卡接口".to_string())
     }
 }
 
-/// 支持网卡自选的秒级网速计算器
+/// 支持网卡自选的秒级网速计算器（稳态下使用 GetIfEntry2 单条采样，切换网卡自动重置基准）
 pub struct SpeedCalculator {
+    last_luid: Option<u64>,
     last_rx: u64,
     last_tx: u64,
     last_time: Instant,
     selected_name: Option<String>,
+    last_gateway_luids: Vec<u64>,
 }
 
 impl SpeedCalculator {
     pub fn new(selected_name: Option<String>, gateway_luids: &[u64]) -> Self {
         if let Ok(stats) = get_interface_traffic(selected_name.as_deref(), gateway_luids) {
             Self {
+                last_luid: Some(stats.luid),
                 last_rx: stats.total_rx,
                 last_tx: stats.total_tx,
                 last_time: Instant::now(),
                 selected_name,
+                last_gateway_luids: gateway_luids.to_vec(),
             }
         } else {
             Self {
+                last_luid: None,
                 last_rx: 0,
                 last_tx: 0,
                 last_time: Instant::now(),
                 selected_name,
+                last_gateway_luids: gateway_luids.to_vec(),
             }
         }
     }
@@ -234,23 +269,42 @@ impl SpeedCalculator {
         gateway_luids: &[u64],
     ) -> (f64, f64) {
         let now = Instant::now();
+        let selection_changed = current_selected != self.selected_name;
+        let gateways_changed = self.last_gateway_luids != gateway_luids;
 
-        // 核心保护机制：如果中途切换了网卡，重置统计基准，防止因字节差分爆发出现网速飙升的 Bug
-        if current_selected != self.selected_name {
-            self.selected_name = current_selected.clone();
-            if let Ok(stats) = get_interface_traffic(current_selected.as_deref(), gateway_luids) {
-                self.last_rx = stats.total_rx;
-                self.last_tx = stats.total_tx;
-                self.last_time = now;
-            }
-            return (0.0, 0.0);
+        if selection_changed {
+            self.selected_name = current_selected;
+        }
+        if gateways_changed {
+            self.last_gateway_luids = gateway_luids.to_vec();
         }
 
-        let current_stats =
+        // 稳态快速路径：选项与网关列表均未变时，按已缓存 LUID 直接单条查询 GetIfEntry2
+        let current_stats = if !selection_changed
+            && !gateways_changed
+            && let Some(luid) = self.last_luid
+            && let Some(fast_stats) = get_interface_traffic_by_luid(luid)
+        {
+            fast_stats
+        } else {
             match get_interface_traffic(self.selected_name.as_deref(), gateway_luids) {
                 Ok(s) => s,
-                Err(_) => return (0.0, 0.0),
-            };
+                Err(_) => {
+                    self.last_luid = None;
+                    return (0.0, 0.0);
+                }
+            }
+        };
+
+        // 核心保护机制：无论手动切换还是自动模式切换活跃网卡，只要 LUID 变化即重置基准，
+        // 避免新旧网卡累计字节差分导致瞬时网速飙升与流量误报警
+        if self.last_luid != Some(current_stats.luid) {
+            self.last_luid = Some(current_stats.luid);
+            self.last_rx = current_stats.total_rx;
+            self.last_tx = current_stats.total_tx;
+            self.last_time = now;
+            return (0.0, 0.0);
+        }
 
         let elapsed = now.duration_since(self.last_time).as_secs_f64();
         if elapsed < 0.1 {

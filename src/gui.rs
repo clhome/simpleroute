@@ -642,6 +642,21 @@ impl eframe::App for SimplerouteApp {
                         let summary = resp.refresh_summary.unwrap_or_default();
                         if let Some(err) = summary.default_metric_error {
                             self.set_error(err);
+                        } else if !summary.auto_activated_route_names.is_empty() {
+                            let msg = if lang == Language::Zh {
+                                format!(
+                                    "已刷新 {} 个网关，并自动激活 {} 条静态路由",
+                                    summary.gateway_count,
+                                    summary.auto_activated_route_names.len()
+                                )
+                            } else {
+                                format!(
+                                    "Refreshed {} gateway(s) and auto-activated {} static route(s)",
+                                    summary.gateway_count,
+                                    summary.auto_activated_route_names.len()
+                                )
+                            };
+                            self.set_success(msg);
                         } else if !summary.updated_route_names.is_empty() {
                             let msg = if lang == Language::Zh {
                                 format!(
@@ -1049,6 +1064,7 @@ impl eframe::App for SimplerouteApp {
                                 status: RouteStatus::Inactive,
                                 retry_attempts: 0,
                                 next_retry_at: None,
+                                suppress_rebuild_notice: false,
                             };
 
                             // 3. 通过 IPC 交给守护进程写入配置并保存

@@ -15,6 +15,9 @@ use crate::traffic::InterfaceInfo;
 pub struct GatewayRefreshSummary {
     pub gateway_count: usize,
     pub updated_route_names: Vec<String>,
+    /// 本次因关联网络上线/网关变更而自动激活的静态路由名称列表
+    #[serde(default)]
+    pub auto_activated_route_names: Vec<String>,
     pub default_metric_error: Option<String>,
 }
 
@@ -234,6 +237,7 @@ mod tests {
             status: RouteStatus::Active,
             retry_attempts: 0,
             next_retry_at: None,
+            suppress_rebuild_notice: false,
         });
 
         let snap = StateSnapshot {
